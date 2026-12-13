@@ -1,0 +1,54 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "fluxrtc",
+  "version-semver": "1.0.0",
+  "description": "FluxRTC: Modern C++20 WebRTC transport stack with standard Annex-B H.264/H.265 support",
+  "license": "MIT",
+  "dependencies": [
+    "libsrtp",
+    "nlohmann-json",
+    "libyuv",
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avdevice",
+        "avformat",
+        "swresample",
+        "swscale",
+        "opus"
+      ]
+    }
+  ],
+  "default-features": [
+    "mbedtls",
+    "datachannel"
+  ],
+  "features": {
+    "mbedtls": {
+      "description": "Use MbedTLS 3 as the TLS/DTLS backend (default, cross-platform)",
+      "dependencies": [
+        "mbedtls"
+      ]
+    },
+    "openssl": {
+      "description": "Use OpenSSL as the TLS/DTLS backend",
+      "dependencies": [
+        "openssl"
+      ]
+    },
+    "datachannel": {
+      "description": "Enable WebRTC DataChannel via usrsctp",
+      "dependencies": [
+        "usrsctp"
+      ]
+    },
+    "audio-dsp": {
+      "description": "Optional Speex audio DSP (AEC/resample/preprocess) in fluxrtc_util",
+      "dependencies": [
+        "speexdsp"
+      ]
+    }
+  }
+}

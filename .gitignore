@@ -1,0 +1,16 @@
+build/
+cmake-build-*/
+__pycache__/
+*.pyc
+.DS_Store
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.lib
+*.exe
+.vscode/
+.idea/
+*.swp

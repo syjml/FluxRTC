@@ -1,0 +1,408 @@
+{
+  "version": 4,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 23,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "cacheVariables": {
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_MANIFEST_MODE": "ON",
+        "VCPKG_MANIFEST_INSTALL": "OFF",
+        "VCPKG_MANIFEST_DIR": "${sourceDir}",
+        "VCPKG_MANIFEST_NO_DEFAULT_FEATURES": "ON",
+        "VCPKG_MANIFEST_FEATURES": "mbedtls;datachannel",
+        "FLUX_TLS_BACKEND": "mbedtls",
+        "FLUX_ENABLE_DATACHANNEL": "ON",
+        "FLUX_BUILD_CORE": "ON",
+        "FLUX_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "mac-base",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Unix Makefiles",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "mac-x64-debug",
+      "displayName": "macOS x64 Debug (Clang)",
+      "inherits": "mac-base",
+      "binaryDir": "${sourceDir}/build/mac-x64-debug-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "VCPKG_TARGET_TRIPLET": "x64-osx",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/mac-x64-clang-mbedtls"
+      }
+    },
+    {
+      "name": "mac-x64-release",
+      "displayName": "macOS x64 Release (Clang)",
+      "inherits": "mac-base",
+      "binaryDir": "${sourceDir}/build/mac-x64-release-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "x86_64",
+        "VCPKG_TARGET_TRIPLET": "x64-osx",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/mac-x64-clang-mbedtls"
+      }
+    },
+    {
+      "name": "mac-arm64-debug",
+      "displayName": "macOS arm64 Debug (Clang)",
+      "inherits": "mac-base",
+      "binaryDir": "${sourceDir}/build/mac-arm64-debug-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/mac-arm64-clang-mbedtls"
+      }
+    },
+    {
+      "name": "mac-arm64-release",
+      "displayName": "macOS arm64 Release (Clang)",
+      "inherits": "mac-base",
+      "binaryDir": "${sourceDir}/build/mac-arm64-release-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_OSX_ARCHITECTURES": "arm64",
+        "VCPKG_TARGET_TRIPLET": "arm64-osx",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/mac-arm64-clang-mbedtls"
+      }
+    },
+    {
+      "name": "win-x64-msvc",
+      "displayName": "Windows x64 (MSVC)",
+      "inherits": "base",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/win-x64-msvc",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/win-x64-msvc-mbedtls"
+      }
+    },
+    {
+      "name": "win-x64-clang-base",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Ninja",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "cacheVariables": {
+        "CMAKE_C_COMPILER": "clang",
+        "CMAKE_CXX_COMPILER": "clang++",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/win-x64-clang-mbedtls"
+      }
+    },
+    {
+      "name": "win-x64-clang-debug",
+      "displayName": "Windows x64 Debug (Clang)",
+      "inherits": "win-x64-clang-base",
+      "binaryDir": "${sourceDir}/build/win-x64-debug-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "win-x64-clang-release",
+      "displayName": "Windows x64 Release (Clang)",
+      "inherits": "win-x64-clang-base",
+      "binaryDir": "${sourceDir}/build/win-x64-release-clang",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "linux-x64-base",
+      "hidden": true,
+      "inherits": "base",
+      "generator": "Unix Makefiles",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "VCPKG_TARGET_TRIPLET": "x64-linux",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed/linux-x64-gcc-mbedtls"
+      }
+    },
+    {
+      "name": "linux-x64-debug",
+      "displayName": "Linux x64 Debug (GCC)",
+      "inherits": "linux-x64-base",
+      "binaryDir": "${sourceDir}/build/linux-x64-debug-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "linux-x64-release",
+      "displayName": "Linux x64 Release (GCC)",
+      "inherits": "linux-x64-base",
+      "binaryDir": "${sourceDir}/build/linux-x64-release-gcc",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "build-mac-x64-debug",
+      "displayName": "Build macOS x64 Debug",
+      "configurePreset": "mac-x64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "build-mac-x64-release",
+      "displayName": "Build macOS x64 Release",
+      "configurePreset": "mac-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "build-mac-arm64-debug",
+      "displayName": "Build macOS arm64 Debug",
+      "configurePreset": "mac-arm64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "build-mac-arm64-release",
+      "displayName": "Build macOS arm64 Release",
+      "configurePreset": "mac-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      }
+    },
+    {
+      "name": "build-win-x64-msvc-debug",
+      "displayName": "Build Windows x64 Debug (MSVC)",
+      "configurePreset": "win-x64-msvc",
+      "configuration": "Debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "build-win-x64-msvc-release",
+      "displayName": "Build Windows x64 Release (MSVC)",
+      "configurePreset": "win-x64-msvc",
+      "configuration": "Release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "build-win-x64-clang-debug",
+      "displayName": "Build Windows x64 Debug (Clang)",
+      "configurePreset": "win-x64-clang-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "build-win-x64-clang-release",
+      "displayName": "Build Windows x64 Release (Clang)",
+      "configurePreset": "win-x64-clang-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "build-linux-x64-debug",
+      "displayName": "Build Linux x64 Debug",
+      "configurePreset": "linux-x64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    },
+    {
+      "name": "build-linux-x64-release",
+      "displayName": "Build Linux x64 Release",
+      "configurePreset": "linux-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      }
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "test-mac-x64-debug",
+      "displayName": "Test macOS x64 Debug",
+      "configurePreset": "mac-x64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-mac-x64-release",
+      "displayName": "Test macOS x64 Release",
+      "configurePreset": "mac-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-mac-arm64-debug",
+      "displayName": "Test macOS arm64 Debug",
+      "configurePreset": "mac-arm64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-mac-arm64-release",
+      "displayName": "Test macOS arm64 Release",
+      "configurePreset": "mac-arm64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Darwin"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-win-x64-msvc-debug",
+      "displayName": "Test Windows x64 Debug (MSVC)",
+      "configurePreset": "win-x64-msvc",
+      "configuration": "Debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-win-x64-msvc-release",
+      "displayName": "Test Windows x64 Release (MSVC)",
+      "configurePreset": "win-x64-msvc",
+      "configuration": "Release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-win-x64-clang-debug",
+      "displayName": "Test Windows x64 Debug (Clang)",
+      "configurePreset": "win-x64-clang-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-win-x64-clang-release",
+      "displayName": "Test Windows x64 Release (Clang)",
+      "configurePreset": "win-x64-clang-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-linux-x64-debug",
+      "displayName": "Test Linux x64 Debug",
+      "configurePreset": "linux-x64-debug",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "test-linux-x64-release",
+      "displayName": "Test Linux x64 Release",
+      "configurePreset": "linux-x64-release",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

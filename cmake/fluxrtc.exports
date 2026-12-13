@@ -1,0 +1,25 @@
+# Exported public C++20 API symbols for macOS (Mach-O ld64).
+# Hides all internal FluxRTC symbols and statically embedded third-party libraries
+# (FFmpeg, libyuv, MbedTLS/OpenSSL, libSRTP, usrsctp, libopus).
+__ZN7fluxrtc14PeerConnection*
+__ZNK7fluxrtc14PeerConnection*
+__ZN7fluxrtc10MediaPacer*
+__ZNK7fluxrtc10MediaPacer*
+__ZN7fluxrtc15PacketizedMedia*
+__ZNK7fluxrtc15PacketizedMedia*
+__ZN7fluxrtc16connectSignaling*
+__ZN7fluxrtc14VideoConverter*
+__ZN7fluxrtc12VideoEncoder*
+__ZNK7fluxrtc12VideoEncoder*
+__ZN7fluxrtc12VideoDecoder*
+__ZNK7fluxrtc12VideoDecoder*
+__ZN7fluxrtc12VideoCapture*
+__ZNK7fluxrtc12VideoCapture*
+__ZN7fluxrtc12AudioEncoder*
+__ZNK7fluxrtc12AudioEncoder*
+__ZN7fluxrtc12AudioDecoder*
+__ZNK7fluxrtc12AudioDecoder*
+__ZN7fluxrtc12AudioCapture*
+__ZNK7fluxrtc12AudioCapture*
+__ZN7fluxrtc11AudioPlayer*
+__ZNK7fluxrtc11AudioPlayer*
