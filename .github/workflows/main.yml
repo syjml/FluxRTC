@@ -18,8 +18,6 @@ env:
 jobs:
   build-windows:
     runs-on: windows-latest
-    env:
-      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
 
     steps:
       - name: Checkout FluxRTC
@@ -37,7 +35,7 @@ jobs:
       - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          path: ${{ runner.temp }}\vcpkg-archives
           key: ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/vcpkg-ports/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-
@@ -46,6 +44,8 @@ jobs:
       # 注：CMake + vcpkg.cmake 工具链会自动读取根目录下的 vcpkg.json 与 vcpkg-configuration.json 并安装依赖
       - name: Configure CMake
         shell: pwsh
+        env:
+          VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
         run: |
           New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
           $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { $env:VCPKG_ROOT }
