@@ -567,6 +567,15 @@ struct VideoCapture::Impl {
                 }
             }
 
+            // Fallback when ID3D11VideoProcessor is unavailable (e.g. WARP software adapter on headless CI):
+            // download GPU texture to CPU so requested output dimensions/format contract is still honored.
+            RawVideoFrame cpuFallback;
+            if (detail::downloadD3D11TextureToCpu(rawSrc.gpu, rawSrc.width, rawSrc.height,
+                                                  PixelFormat::BGRA, cpuFallback).ok()) {
+                cpuFallback.setPts(ptsUs);
+                emitTransformed(cpuFallback.view(), ptsUs);
+                return;
+            }
             deliverRawFrame(rawSrc);
             return;
         }

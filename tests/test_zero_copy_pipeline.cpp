@@ -152,13 +152,12 @@ void testWindowsFullZeroCopyPipeline(ScreenCaptureBackend capBackend,
     // 5. Capture -> Encode -> Decode -> Render in a single zero-copy GPU loop
     std::mutex mtx;
     std::condition_variable cv;
+    int capCount = 0;
     int gpuCapCount = 0;
     int encodedPkts = 0;
     int gpuDecCount = 0;
     int renderedFrames = 0;
     bool rendererUsedZeroCopy = false;
-
-    std::vector<RawVideoFrame> capturedForRender;
 
     FLUX_CHECK(cap.start([&](const RawVideoFrameView& raw) {
         std::lock_guard<std::mutex> lock(mtx);
@@ -166,9 +165,14 @@ void testWindowsFullZeroCopyPipeline(ScreenCaptureBackend capBackend,
             return;
         }
         FLUX_CHECK(raw.isValid());
-        FLUX_CHECK(raw.isGpu());
-        FLUX_CHECK(raw.gpu.type == FrameMemoryType::D3D11Texture);
-        ++gpuCapCount;
+        ++capCount;
+        if (raw.isGpu()) {
+            FLUX_CHECK(raw.gpu.type == FrameMemoryType::D3D11Texture);
+            ++gpuCapCount;
+        } else {
+            // Software WARP adapter (e.g. headless CI) lacks ID3D11VideoProcessor and falls back to CPU scaling
+            FLUX_CHECK(!dec.isHardwareAccelerated());
+        }
 
         std::vector<EncodedVideoPacket> pkts;
         Status encSt = enc.encode(raw, pkts);
@@ -241,15 +245,19 @@ void testWindowsFullZeroCopyPipeline(ScreenCaptureBackend capBackend,
     enc.close();
 
     std::cout << "[info] zero-copy pipeline (" << capName << " -> " << renName << "): "
-              << "gpuCap=" << gpuCapCount << " pkts=" << encodedPkts
+              << "cap=" << capCount << " gpuCap=" << gpuCapCount << " pkts=" << encodedPkts
               << " gpuDec=" << gpuDecCount << " rendered=" << renderedFrames
               << " renZeroCopy=" << (rendererUsedZeroCopy ? "yes" : "no") << "\n";
 
-    FLUX_CHECK(gpuCapCount > 0);
+    FLUX_CHECK(capCount > 0);
     FLUX_CHECK(encodedPkts > 0);
     FLUX_CHECK(renderedFrames >= 5);
-    if (renBackend == VideoRendererBackend::D3D11 && dec.isHardwareAccelerated()) {
-        FLUX_CHECK(rendererUsedZeroCopy);
+    if (dec.isHardwareAccelerated()) {
+        FLUX_CHECK(gpuCapCount > 0);
+        FLUX_CHECK(gpuDecCount > 0);
+        if (renBackend == VideoRendererBackend::D3D11) {
+            FLUX_CHECK(rendererUsedZeroCopy);
+        }
     }
 }
 #endif

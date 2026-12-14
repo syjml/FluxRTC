@@ -612,10 +612,12 @@ void testWindowsScreenCaptureBackends() {
             if (backend == ScreenCaptureBackend::GDI) {
                 FLUX_CHECK(!frame.isGpu());
                 FLUX_CHECK(frame.format == PixelFormat::I420);
-            } else {
-                // WGC & DXGI automatically deliver zero-copy D3D11 GPU textures
-                FLUX_CHECK(frame.isGpu());
+            } else if (frame.isGpu()) {
+                // Hardware GPU: WGC & DXGI deliver zero-copy D3D11 textures;
+                // on software-only WARP CI runners without ID3D11VideoProcessor, gracefully falls back to CPU scaling.
                 FLUX_CHECK(frame.gpu.type == FrameMemoryType::D3D11Texture);
+            } else {
+                FLUX_CHECK(frame.format == PixelFormat::I420);
             }
             FLUX_CHECK(frame.pts > lastPts);
             lastPts = frame.pts;

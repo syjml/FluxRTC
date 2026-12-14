@@ -157,6 +157,7 @@ public:
         uploadW_ = 0;
         uploadH_ = 0;
         cpuBgraScratch_.reset();
+        backBufferCpu_.reset();
         swapChain_.Reset();
         context_.Reset();
         device_.Reset();
@@ -239,16 +240,34 @@ public:
             backBuffer.Get(), vpW_, vpH_,
             &dstRect, &srcRect, Rotation::None);
         if (!blitSt.ok()) {
-            // Fallback for identical-size BGRA surfaces if ID3D11VideoProcessor is unavailable (e.g. WARP)
-            D3D11_TEXTURE2D_DESC srcDesc{};
-            srcTex->GetDesc(&srcDesc);
-            if (srcDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
-                static_cast<int32_t>(srcDesc.Width) == vpW_ &&
-                static_cast<int32_t>(srcDesc.Height) == vpH_) {
-                context_->CopySubresourceRegion(backBuffer.Get(), 0, 0, 0, 0, srcTex.Get(), srcSlice, nullptr);
-            } else {
-                return blitSt;
+            // Fallback when ID3D11VideoProcessor is unavailable (e.g. WARP software adapter):
+            // scale/letterbox into a vpW_ x vpH_ BGRA CPU buffer and upload directly to the back buffer.
+            RawVideoFrame cpuSrc;
+            RawVideoFrameView srcView = frame;
+            if (frame.isGpu()) {
+                if (auto dlSt = downloadD3D11TextureToCpu(
+                        frame.gpu, frame.width, frame.height, PixelFormat::BGRA, cpuSrc); !dlSt) {
+                    return dlSt;
+                }
+                srcView = cpuSrc.view();
             }
+
+            D3D11_TEXTURE2D_DESC bbDesc{};
+            backBuffer->GetDesc(&bbDesc);
+            const int32_t bbW = static_cast<int32_t>(bbDesc.Width);
+            const int32_t bbH = static_cast<int32_t>(bbDesc.Height);
+            if (backBufferCpu_.width() != bbW || backBufferCpu_.height() != bbH ||
+                backBufferCpu_.format() != PixelFormat::BGRA) {
+                backBufferCpu_.allocate(PixelFormat::BGRA, bbW, bbH, 0);
+            }
+            if (auto scaleSt = VideoConverter::convertAndScale(srcView, backBufferCpu_.mutableView()); !scaleSt) {
+                return scaleSt;
+            }
+            if (auto upSt = uploadCpuFrame(backBufferCpu_.view()); !upSt) {
+                return upSt;
+            }
+            context_->CopyResource(backBuffer.Get(), uploadTex_.Get());
+            zeroCopyActive_ = false;
         }
 
         hr = swapChain_->Present(config_.vsync ? 1 : 0, 0);
@@ -312,6 +331,7 @@ private:
     int32_t uploadW_{0};
     int32_t uploadH_{0};
     RawVideoFrame cpuBgraScratch_{};
+    RawVideoFrame backBufferCpu_{};
 };
 
 } // namespace
