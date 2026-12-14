@@ -39,6 +39,7 @@ jobs:
           key: ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/vcpkg-ports/**') }}
           restore-keys: |
             ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-
+          save-always: true
 
       # 3. 配置 CMake 并触发 vcpkg Manifest 自动安装
       # 注：CMake + vcpkg.cmake 工具链会自动读取根目录下的 vcpkg.json 与 vcpkg-configuration.json 并安装依赖

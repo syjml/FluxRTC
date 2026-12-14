@@ -190,10 +190,10 @@ void FluxSctp::sendData(FluxFrame* msgFrame) {
 	fluxrtc::endian::putBe32(reinterpret_cast<char*>(&spa.sendv_sndinfo.snd_ppid),
 	                         static_cast<uint32_t>(msgFrame->mediaType));
 
-	const ssize_t err = usrsctp_sendv(localSock, msgFrame->payload, msgFrame->nb, nullptr, 0,
-	                                  &spa, sizeof(spa), SCTP_SENDV_SPA, 0);
+	const auto err = usrsctp_sendv(localSock, msgFrame->payload, msgFrame->nb, nullptr, 0,
+	                               &spa, sizeof(spa), SCTP_SENDV_SPA, 0);
 	if (err < 0) {
-		fluxrtc::log::error("sctp send error(%zd)", err);
+		fluxrtc::log::error("sctp send error(%lld)", static_cast<long long>(err));
 	}
 }
 

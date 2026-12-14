@@ -8,6 +8,12 @@
 #include <internal/flux_config.h>
 
 #ifdef _MSC_VER
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Windows.h>
 #define flux_usleep(x) Sleep(x>1000?x/1000:1)
 //void flux_usleep(int ns){

@@ -21,7 +21,7 @@ namespace fluxrtc::net {
 
 namespace {
 
-inline uint32_t& ipv4AddrField(struct sockaddr_in& addr4) noexcept {
+inline auto& ipv4AddrField(struct sockaddr_in& addr4) noexcept {
 #if Flux_OS_WIN
     return addr4.sin_addr.S_un.S_addr;
 #else
@@ -31,9 +31,9 @@ inline uint32_t& ipv4AddrField(struct sockaddr_in& addr4) noexcept {
 
 inline uint32_t ipv4AddrField(const struct sockaddr_in& addr4) noexcept {
 #if Flux_OS_WIN
-    return addr4.sin_addr.S_un.S_addr;
+    return static_cast<uint32_t>(addr4.sin_addr.S_un.S_addr);
 #else
-    return addr4.sin_addr.s_addr;
+    return static_cast<uint32_t>(addr4.sin_addr.s_addr);
 #endif
 }
 
