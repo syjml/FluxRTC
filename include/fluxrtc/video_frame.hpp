@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,35 @@ enum class ScaleFilter : int32_t {
     Linear   = 1, // Horizontal linear interpolation
     Bilinear = 2, // Bilinear interpolation (good quality/speed default)
     Box      = 3  // Box filter (best for downscaling)
+};
+
+// ---------------------------------------------------------------------------
+// Zero-Copy GPU Frame Memory Descriptor (opaque platform handles, zero OS header leak)
+// ---------------------------------------------------------------------------
+enum class FrameMemoryType : int32_t {
+    Cpu           = 0, // System RAM planes in RawVideoFrameView::data[0..3]
+    D3D11Texture  = 1, // Windows ID3D11Texture2D* (+ subresourceIndex & shared ID3D11Device*)
+    CVPixelBuffer = 2  // Apple CVPixelBufferRef (IOSurface-backed)
+};
+
+struct GpuFrameHandle {
+    FrameMemoryType type{FrameMemoryType::Cpu};
+    /// Platform GPU device handle (Windows: ID3D11Device*, Apple: nullptr).
+    void* device{nullptr};
+    /// Platform GPU texture/surface handle (Windows: ID3D11Texture2D*, Apple: CVPixelBufferRef).
+    void* texture{nullptr};
+    /// Texture array slice index (e.g. Windows D3D11VA decode texture array index).
+    uint32_t subresourceIndex{0};
+    /// Optional cross-device shared handle (Windows HANDLE) when created with shared flag.
+    void* sharedHandle{nullptr};
+    /// Native GPU pixel format (e.g. PixelFormat::BGRA from WGC/DXGI, PixelFormat::NV12 from D3D11VA).
+    PixelFormat nativeFormat{PixelFormat::Unknown};
+    /// Reference-counted owner keeping underlying GPU texture / AVFrame / CVPixelBuffer alive.
+    std::shared_ptr<void> keepAlive{};
+
+    [[nodiscard]] bool isValid() const noexcept {
+        return type != FrameMemoryType::Cpu && texture != nullptr;
+    }
 };
 
 [[nodiscard]] constexpr std::string_view pixelFormatName(PixelFormat fmt) noexcept {
@@ -142,10 +172,19 @@ struct RawVideoFrameView {
     int32_t height{0};
     PixelFormat format{PixelFormat::Unknown};
     int64_t pts{0};
+    /// Populated when the frame resides in GPU memory (zero-copy capture/decode/render path).
+    GpuFrameHandle gpu{};
+
+    [[nodiscard]] bool isGpu() const noexcept {
+        return gpu.isValid();
+    }
 
     [[nodiscard]] bool isValid() const noexcept {
         if (width <= 0 || height <= 0) {
             return false;
+        }
+        if (gpu.isValid()) {
+            return true;
         }
         const int32_t planes = pixelFormatPlaneCount(format);
         if (planes <= 0) {
@@ -157,6 +196,18 @@ struct RawVideoFrameView {
             }
         }
         return true;
+    }
+
+    [[nodiscard]] static RawVideoFrameView fromGpu(GpuFrameHandle gpuHandle,
+                                                   int32_t width, int32_t height,
+                                                   int64_t pts = 0) noexcept {
+        RawVideoFrameView view{};
+        view.width = width;
+        view.height = height;
+        view.format = gpuHandle.nativeFormat;
+        view.pts = pts;
+        view.gpu = std::move(gpuHandle);
+        return view;
     }
 
     [[nodiscard]] static RawVideoFrameView fromI420(const uint8_t* y, int32_t strideY,
@@ -445,12 +496,26 @@ public:
         return frame;
     }
 
+    [[nodiscard]] static RawVideoFrame fromGpu(GpuFrameHandle gpuHandle,
+                                               int32_t width,
+                                               int32_t height,
+                                               int64_t pts = 0) noexcept {
+        RawVideoFrame frame;
+        frame.format_ = gpuHandle.nativeFormat;
+        frame.width_ = width;
+        frame.height_ = height;
+        frame.pts_ = pts;
+        frame.gpu_ = std::move(gpuHandle);
+        return frame;
+    }
+
     bool allocate(PixelFormat format, int32_t width, int32_t height, int64_t pts = 0) {
         const size_t total = requiredFrameBytes(format, width, height);
         if (total == 0) {
             reset();
             return false;
         }
+        gpu_ = {};
         storage_.assign(total, 0);
         format_ = format;
         width_ = width;
@@ -461,13 +526,16 @@ public:
 
     void reset() noexcept {
         storage_.clear();
+        gpu_ = {};
         format_ = PixelFormat::Unknown;
         width_ = 0;
         height_ = 0;
         pts_ = 0;
     }
 
-    [[nodiscard]] bool empty() const noexcept { return storage_.empty(); }
+    [[nodiscard]] bool empty() const noexcept { return storage_.empty() && !gpu_.isValid(); }
+    [[nodiscard]] bool isGpu() const noexcept { return gpu_.isValid(); }
+    [[nodiscard]] const GpuFrameHandle& gpu() const noexcept { return gpu_; }
     [[nodiscard]] PixelFormat format() const noexcept { return format_; }
     [[nodiscard]] int32_t width() const noexcept { return width_; }
     [[nodiscard]] int32_t height() const noexcept { return height_; }
@@ -478,6 +546,9 @@ public:
     [[nodiscard]] std::span<uint8_t> mutableBytes() noexcept { return storage_; }
 
     [[nodiscard]] RawVideoFrameView view() const noexcept {
+        if (gpu_.isValid()) {
+            return RawVideoFrameView::fromGpu(gpu_, width_, height_, pts_);
+        }
         return RawVideoFrameView::fromContiguous(format_, storage_.data(), width_, height_, pts_);
     }
 
@@ -487,10 +558,33 @@ public:
 
 private:
     std::vector<uint8_t> storage_{};
+    GpuFrameHandle gpu_{};
     PixelFormat format_{PixelFormat::Unknown};
     int32_t width_{0};
     int32_t height_{0};
     int64_t pts_{0};
+};
+
+// ---------------------------------------------------------------------------
+// Encoded Annex-B Video Packet (shared by VideoEncoder & Compressed File Capture)
+// ---------------------------------------------------------------------------
+struct EncodedVideoPacket {
+    /// Standard Annex-B bitstream (00 00 00 01 start codes). Keyframes include parameter sets.
+    std::vector<uint8_t> data{};
+    int64_t pts{0};
+    int64_t dts{0};
+    bool isKeyframe{false};
+    VideoCodec codec{VideoCodec::H264};
+
+    [[nodiscard]] VideoFrameView asFrameView(int32_t uid = 0) const noexcept {
+        return VideoFrameView{
+            .data = data,
+            .pts = pts,
+            .isKeyframe = isKeyframe,
+            .codec = codec,
+            .uid = uid,
+        };
+    }
 };
 
 } // namespace fluxrtc

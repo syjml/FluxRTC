@@ -4,6 +4,10 @@
 //
 #include <fluxrtc/video_converter.hpp>
 
+#if defined(_WIN32)
+#include "WinD3D11Context.hpp"
+#endif
+
 #include <libyuv.h>
 
 #include <string>
@@ -367,6 +371,15 @@ Status VideoConverter::convert(const RawVideoFrameView& src, const MutableRawVid
     if (src.width != dst.width || src.height != dst.height) {
         return Status::Error(-1, "Source and destination dimensions must match for convert()");
     }
+#if defined(_WIN32)
+    if (src.isGpu() && src.gpu.type == FrameMemoryType::D3D11Texture) {
+        RawVideoFrame cpuFrame;
+        if (auto st = detail::downloadD3D11TextureToCpu(src.gpu, src.width, src.height, dst.format, cpuFrame); !st) {
+            return st;
+        }
+        return copySameFormat(cpuFrame.view(), dst);
+    }
+#endif
     if (src.format == dst.format) {
         return copySameFormat(src, dst);
     }
@@ -601,6 +614,18 @@ Status VideoConverter::convertAndScale(const RawVideoFrameView& src,
     if (!src.isValid() || !dst.isValid()) {
         return Status::Error(-1, "Invalid source or destination video frame view");
     }
+#if defined(_WIN32)
+    if (src.isGpu() && src.gpu.type == FrameMemoryType::D3D11Texture) {
+        RawVideoFrame cpuFrame;
+        const PixelFormat readFmt = (src.gpu.nativeFormat != PixelFormat::Unknown)
+                                        ? src.gpu.nativeFormat
+                                        : PixelFormat::BGRA;
+        if (auto st = detail::downloadD3D11TextureToCpu(src.gpu, src.width, src.height, readFmt, cpuFrame); !st) {
+            return st;
+        }
+        return convertAndScale(cpuFrame.view(), dst, filter);
+    }
+#endif
     if (src.format == dst.format) {
         return scale(src, dst, filter);
     }

@@ -267,14 +267,27 @@ if(FLUX_BUILD_CORE)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/media/VideoCapture.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/media/VideoCodec.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/media/VideoConverter.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/media/VideoRenderer.cpp"
     )
     if(APPLE)
         enable_language(OBJCXX)
-        list(APPEND FLUX_MEDIA_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm")
-        set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm"
+        list(APPEND FLUX_MEDIA_SRCS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleVideoRendererMetal.mm"
+        )
+        set_source_files_properties(
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleVideoRendererMetal.mm"
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
     elseif(WIN32)
-        list(APPEND FLUX_MEDIA_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinScreenCapture.cpp")
+        list(APPEND FLUX_MEDIA_SRCS
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinCameraCapture.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinD3D11Context.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinMfEncoder.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinScreenCapture.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinVideoRendererD3D11.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinVideoRendererGL.cpp"
+        )
     endif()
 
     add_library(fluxrtc_media_obj OBJECT ${FLUX_MEDIA_SRCS})
@@ -319,7 +332,10 @@ if(FLUX_BUILD_CORE)
             "-framework AudioToolbox"
             "-framework AVFoundation"
             "-framework CoreGraphics"
+            "-framework CoreVideo"
             "-framework Foundation"
+            "-framework Metal"
+            "-framework QuartzCore"
         )
         target_link_options(FluxRTC PRIVATE
             "-Wl,-exported_symbols_list,${CMAKE_CURRENT_SOURCE_DIR}/cmake/fluxrtc.exports"
@@ -327,7 +343,7 @@ if(FLUX_BUILD_CORE)
     elseif(UNIX)
         target_link_options(FluxRTC PRIVATE "-Wl,--exclude-libs,ALL")
     elseif(WIN32)
-        target_link_libraries(FluxRTC PRIVATE ws2_32 iphlpapi d3d11 dxgi gdi32 user32)
+        target_link_libraries(FluxRTC PRIVATE ws2_32 iphlpapi d3d11 dxgi gdi32 user32 mf mfplat mfreadwrite mfuuid ole32 opengl32)
     endif()
 
     set_target_properties(FluxRTC PROPERTIES

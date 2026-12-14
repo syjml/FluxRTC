@@ -5,6 +5,7 @@
 #if defined(_WIN32)
 
 #include "WinScreenCapture.hpp"
+#include "WinD3D11Context.hpp"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -297,46 +298,32 @@ public:
 
         roInit_ = std::make_unique<ScopedRoInit>(api);
 
-        // 1. Create D3D11 device with BGRA support
-        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        };
-        D3D_FEATURE_LEVEL actualLevel{};
-        HRESULT hr = api.d3d11CreateDevice(
-            nullptr,
-            D3D_DRIVER_TYPE_HARDWARE,
-            nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            kLevels,
-            static_cast<UINT>(std::size(kLevels)),
-            D3D11_SDK_VERSION,
-            &d3dDevice_,
-            &actualLevel,
-            &d3dContext_);
-        if (FAILED(hr)) {
-            // Fallback to WARP software adapter (e.g. headless/VM environments)
-            hr = api.d3d11CreateDevice(
-                nullptr,
-                D3D_DRIVER_TYPE_WARP,
-                nullptr,
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                kLevels,
-                static_cast<UINT>(std::size(kLevels)),
-                D3D11_SDK_VERSION,
-                &d3dDevice_,
-                &actualLevel,
-                &d3dContext_);
-        }
-        if (FAILED(hr) || !d3dDevice_ || !d3dContext_) {
-            close();
-            return Status::Error(static_cast<int>(hr), "WGC D3D11CreateDevice failed: " + hrToString(hr));
+        // 1. Reuse shared multithread-protected D3D11 device so WGC frames stay zero-copy
+        // with Media Foundation encoder and D3D11/OpenGL renderers.
+        auto& sharedD3D = SharedD3D11Context::instance();
+        if (auto st = sharedD3D.ensure(); st.ok()) {
+            d3dDevice_ = sharedD3D.device();
+            d3dContext_ = sharedD3D.context();
+        } else {
+            static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            };
+            D3D_FEATURE_LEVEL actualLevel{};
+            HRESULT hr = api.d3d11CreateDevice(
+                nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                kLevels, static_cast<UINT>(std::size(kLevels)), D3D11_SDK_VERSION,
+                &d3dDevice_, &actualLevel, &d3dContext_);
+            if (FAILED(hr) || !d3dDevice_ || !d3dContext_) {
+                close();
+                return Status::Error(static_cast<int>(hr), "WGC D3D11CreateDevice failed: " + hrToString(hr));
+            }
         }
 
         ComPtr<IDXGIDevice> dxgiDevice;
-        hr = d3dDevice_.As(&dxgiDevice);
+        HRESULT hr = d3dDevice_.As(&dxgiDevice);
         if (FAILED(hr)) {
             close();
             return Status::Error(static_cast<int>(hr), "WGC QueryInterface(IDXGIDevice) failed: " + hrToString(hr));
@@ -444,6 +431,7 @@ public:
 
             latestFrame_.reset();
             spareFrame_.reset();
+            latestGpuFrame_ = {};
 
             handler_.Attach(new WgcFrameArrivedHandler(
                 [this](ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* sender) {
@@ -519,6 +507,13 @@ public:
             stagingTex_.Reset();
             stagingW_ = 0;
             stagingH_ = 0;
+            for (auto& slot : gpuPool_) {
+                slot.tex.Reset();
+                slot.sharedHandle = nullptr;
+            }
+            gpuPoolW_ = 0;
+            gpuPoolH_ = 0;
+            latestGpuFrame_ = {};
             captureItem_.Reset();
             framePoolStatics_.Reset();
             winrtDevice_.Reset();
@@ -526,6 +521,7 @@ public:
             d3dDevice_.Reset();
             latestFrame_.reset();
             spareFrame_.reset();
+            latestGpuFrame_ = {};
             opened_ = false;
         }
         roInit_.reset();
@@ -613,6 +609,58 @@ private:
         int32_t stride{0};
     };
 
+    struct GpuPoolSlot {
+        ComPtr<ID3D11Texture2D> tex{};
+        HANDLE sharedHandle{nullptr};
+    };
+
+    struct GpuSnapshot {
+        GpuFrameHandle handle{};
+        int32_t width{0};
+        int32_t height{0};
+    };
+
+    bool ensureGpuPoolLocked(UINT width, UINT height) {
+        if (gpuPool_[0].tex && gpuPoolW_ == width && gpuPoolH_ == height) {
+            return true;
+        }
+        for (auto& slot : gpuPool_) {
+            slot.tex.Reset();
+            slot.sharedHandle = nullptr;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = width;
+        desc.Height = height;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        for (auto& slot : gpuPool_) {
+            HRESULT hr = d3dDevice_->CreateTexture2D(&desc, nullptr, &slot.tex);
+            if (FAILED(hr) || !slot.tex) {
+                desc.MiscFlags = 0;
+                hr = d3dDevice_->CreateTexture2D(&desc, nullptr, &slot.tex);
+                if (FAILED(hr) || !slot.tex) {
+                    gpuPoolW_ = 0;
+                    gpuPoolH_ = 0;
+                    return false;
+                }
+            }
+            ComPtr<IDXGIResource> dxgiRes;
+            if (SUCCEEDED(slot.tex.As(&dxgiRes)) && dxgiRes) {
+                dxgiRes->GetSharedHandle(&slot.sharedHandle);
+            }
+        }
+        gpuPoolW_ = width;
+        gpuPoolH_ = height;
+        gpuPoolIdx_ = 0;
+        return true;
+    }
+
     void onFrameArrived(ABI::Windows::Graphics::Capture::IDirect3D11CaptureFramePool* sender) {
         if (!running_.load(std::memory_order_acquire) || !sender) {
             return;
@@ -646,50 +694,17 @@ private:
 
                     const UINT copyW = std::min<UINT>(static_cast<UINT>(contentSize.Width), srcDesc.Width);
                     const UINT copyH = std::min<UINT>(static_cast<UINT>(contentSize.Height), srcDesc.Height);
-                    if (copyW > 0 && copyH > 0 && ensureStagingTextureLocked(copyW, copyH)) {
-                        D3D11_BOX box{};
-                        box.left = 0;
-                        box.top = 0;
-                        box.front = 0;
-                        box.right = copyW;
-                        box.bottom = copyH;
-                        box.back = 1;
-                        d3dContext_->CopySubresourceRegion(stagingTex_.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
-
-                        D3D11_MAPPED_SUBRESOURCE mapped{};
-                        if (SUCCEEDED(d3dContext_->Map(stagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                            // Double-buffered immutable snapshots so runEmitLoop never deep-copies 4K/5K frames
-                            std::shared_ptr<BgraBuffer> dstBuf;
-                            if (spareFrame_ && spareFrame_.use_count() == 1) {
-                                dstBuf = std::move(spareFrame_);
-                            } else {
-                                dstBuf = std::make_shared<BgraBuffer>();
-                            }
-
-                            const int32_t rowBytes = static_cast<int32_t>(copyW) * 4;
-                            dstBuf->data.resize(static_cast<size_t>(rowBytes) * static_cast<size_t>(copyH));
-                            const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
-                            if (mapped.RowPitch == static_cast<UINT>(rowBytes)) {
-                                std::memcpy(dstBuf->data.data(), srcBytes, dstBuf->data.size());
-                            } else {
-                                for (UINT y = 0; y < copyH; ++y) {
-                                    std::memcpy(dstBuf->data.data() + static_cast<size_t>(y) * rowBytes,
-                                                srcBytes + static_cast<size_t>(y) * mapped.RowPitch,
-                                                static_cast<size_t>(rowBytes));
-                                }
-                            }
-                            d3dContext_->Unmap(stagingTex_.Get(), 0);
-
-                            dstBuf->width = static_cast<int32_t>(copyW);
-                            dstBuf->height = static_cast<int32_t>(copyH);
-                            dstBuf->stride = rowBytes;
-
-                            if (latestFrame_ && latestFrame_.use_count() == 1) {
-                                spareFrame_ = std::move(latestFrame_);
-                            }
-                            latestFrame_ = std::move(dstBuf);
-                            frameCv_.notify_all();
-                        }
+                    if (copyW > 0 && copyH > 0 && ensureGpuPoolLocked(copyW, copyH)) {
+                        // Zero-copy GPU-only path: VRAM -> VRAM copy, zero CPU readback
+                        D3D11_BOX box{0, 0, 0, copyW, copyH, 1};
+                        auto& slot = gpuPool_[gpuPoolIdx_];
+                        gpuPoolIdx_ = (gpuPoolIdx_ + 1) % gpuPool_.size();
+                        d3dContext_->CopySubresourceRegion(slot.tex.Get(), 0, 0, 0, 0, srcTex.Get(), 0, &box);
+                        latestGpuFrame_.handle = makeD3D11GpuHandle(
+                            d3dDevice_.Get(), slot.tex.Get(), 0, PixelFormat::BGRA, slot.sharedHandle);
+                        latestGpuFrame_.width = static_cast<int32_t>(copyW);
+                        latestGpuFrame_.height = static_cast<int32_t>(copyH);
+                        frameCv_.notify_all();
                     }
                 }
             }
@@ -715,11 +730,12 @@ private:
     void runEmitLoop() {
         const auto framePeriod = std::chrono::microseconds(1'000'000 / std::max(1, config_.fps));
 
-        // Wait for the initial WGC frame to arrive
+        // Wait for the initial WGC GPU frame to arrive
         {
             std::unique_lock<std::mutex> lock(stateMutex_);
             frameCv_.wait(lock, [this]() {
-                return latestFrame_ != nullptr || !running_.load(std::memory_order_acquire);
+                return latestGpuFrame_.handle.isValid() ||
+                       !running_.load(std::memory_order_acquire);
             });
         }
 
@@ -727,16 +743,15 @@ private:
         int64_t frameIndex = 0;
 
         while (running_.load(std::memory_order_acquire)) {
-            std::shared_ptr<BgraBuffer> snap;
+            GpuSnapshot gpuSnap{};
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
-                snap = latestFrame_;
+                gpuSnap = latestGpuFrame_;
             }
-
-            if (snap && snap->width > 0 && snap->height > 0 && !snap->data.empty()) {
+            if (gpuSnap.handle.isValid() && gpuSnap.width > 0 && gpuSnap.height > 0) {
                 const int64_t ptsUs = frameIndex * framePeriod.count();
-                const auto view = RawVideoFrameView::fromPacked(
-                    PixelFormat::BGRA, snap->data.data(), snap->stride, snap->width, snap->height, ptsUs);
+                const auto view = RawVideoFrameView::fromGpu(
+                    std::move(gpuSnap.handle), gpuSnap.width, gpuSnap.height, ptsUs);
                 if (callback_) {
                     callback_(view, ptsUs);
                 }
@@ -766,6 +781,10 @@ private:
     ComPtr<ID3D11Texture2D> stagingTex_{};
     UINT stagingW_{0};
     UINT stagingH_{0};
+    std::array<GpuPoolSlot, 3> gpuPool_{};
+    UINT gpuPoolW_{0};
+    UINT gpuPoolH_{0};
+    size_t gpuPoolIdx_{0};
 
     ComPtr<ABI::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice> winrtDevice_{};
     ComPtr<ABI::Windows::Graphics::Capture::IGraphicsCaptureItem> captureItem_{};
@@ -781,6 +800,7 @@ private:
     std::condition_variable frameCv_{};
     std::shared_ptr<BgraBuffer> latestFrame_{};
     std::shared_ptr<BgraBuffer> spareFrame_{};
+    GpuSnapshot latestGpuFrame_{};
 
     std::atomic<bool> running_{false};
     std::thread worker_{};
@@ -861,6 +881,11 @@ private:
     void releaseDuplication() noexcept {
         duplication_.Reset();
         stagingTex_.Reset();
+        for (auto& slot : gpuPool_) {
+            slot.tex.Reset();
+            slot.sharedHandle = nullptr;
+        }
+        latestGpuHandle_ = {};
         output1_.Reset();
         d3dContext_.Reset();
         d3dDevice_.Reset();
@@ -908,26 +933,42 @@ private:
             return Status::Error(-1, "DXGI could not locate an IDXGIOutput matching target monitor");
         }
 
-        static constexpr D3D_FEATURE_LEVEL kLevels[] = {
-            D3D_FEATURE_LEVEL_11_1,
-            D3D_FEATURE_LEVEL_11_0,
-            D3D_FEATURE_LEVEL_10_1,
-            D3D_FEATURE_LEVEL_10_0,
-        };
-        D3D_FEATURE_LEVEL actualLevel{};
-        hr = D3D11CreateDevice(
-            matchedAdapter.Get(),
-            D3D_DRIVER_TYPE_UNKNOWN,
-            nullptr,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            kLevels,
-            static_cast<UINT>(std::size(kLevels)),
-            D3D11_SDK_VERSION,
-            &d3dDevice_,
-            &actualLevel,
-            &d3dContext_);
-        if (FAILED(hr) || !d3dDevice_ || !d3dContext_) {
-            return Status::Error(static_cast<int>(hr), "DXGI D3D11CreateDevice failed: " + hrToString(hr));
+        // Reuse SharedD3D11Context if the matched adapter matches the shared device LUID
+        // so DXGI frames share the same D3D11 device with MF encoder & D3D11 renderer.
+        DXGI_ADAPTER_DESC1 adapterDesc{};
+        matchedAdapter->GetDesc1(&adapterDesc);
+        auto& sharedD3D = SharedD3D11Context::instance();
+        if (sharedD3D.ensure().ok() &&
+            sharedD3D.adapterLuid().LowPart == adapterDesc.AdapterLuid.LowPart &&
+            sharedD3D.adapterLuid().HighPart == adapterDesc.AdapterLuid.HighPart) {
+            d3dDevice_ = sharedD3D.device();
+            d3dContext_ = sharedD3D.context();
+        } else {
+            static constexpr D3D_FEATURE_LEVEL kLevels[] = {
+                D3D_FEATURE_LEVEL_11_1,
+                D3D_FEATURE_LEVEL_11_0,
+                D3D_FEATURE_LEVEL_10_1,
+                D3D_FEATURE_LEVEL_10_0,
+            };
+            D3D_FEATURE_LEVEL actualLevel{};
+            hr = D3D11CreateDevice(
+                matchedAdapter.Get(),
+                D3D_DRIVER_TYPE_UNKNOWN,
+                nullptr,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                kLevels,
+                static_cast<UINT>(std::size(kLevels)),
+                D3D11_SDK_VERSION,
+                &d3dDevice_,
+                &actualLevel,
+                &d3dContext_);
+            if (FAILED(hr) || !d3dDevice_ || !d3dContext_) {
+                return Status::Error(static_cast<int>(hr), "DXGI D3D11CreateDevice failed: " + hrToString(hr));
+            }
+            ComPtr<ID3D10Multithread> mt;
+            if (SUCCEEDED(d3dDevice_.As(&mt)) && mt) {
+                mt->SetMultithreadProtected(TRUE);
+            }
         }
 
         hr = matchedOutput.As(&output1_);
@@ -949,19 +990,33 @@ private:
             return Status::Error(-1, "DXGI duplication returned invalid desktop dimensions");
         }
 
-        D3D11_TEXTURE2D_DESC stageDesc{};
-        stageDesc.Width = static_cast<UINT>(desktopW_);
-        stageDesc.Height = static_cast<UINT>(desktopH_);
-        stageDesc.MipLevels = 1;
-        stageDesc.ArraySize = 1;
-        stageDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        stageDesc.SampleDesc.Count = 1;
-        stageDesc.Usage = D3D11_USAGE_STAGING;
-        stageDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-        hr = d3dDevice_->CreateTexture2D(&stageDesc, nullptr, &stagingTex_);
-        if (FAILED(hr) || !stagingTex_) {
-            return Status::Error(static_cast<int>(hr), "DXGI CreateTexture2D(staging) failed: " + hrToString(hr));
+        D3D11_TEXTURE2D_DESC gpuDesc{};
+        gpuDesc.Width = static_cast<UINT>(desktopW_);
+        gpuDesc.Height = static_cast<UINT>(desktopH_);
+        gpuDesc.MipLevels = 1;
+        gpuDesc.ArraySize = 1;
+        gpuDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        gpuDesc.SampleDesc.Count = 1;
+        gpuDesc.Usage = D3D11_USAGE_DEFAULT;
+        gpuDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+        gpuDesc.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+
+        for (auto& slot : gpuPool_) {
+            hr = d3dDevice_->CreateTexture2D(&gpuDesc, nullptr, &slot.tex);
+            if (FAILED(hr) || !slot.tex) {
+                gpuDesc.MiscFlags = 0;
+                hr = d3dDevice_->CreateTexture2D(&gpuDesc, nullptr, &slot.tex);
+                if (FAILED(hr) || !slot.tex) {
+                    return Status::Error(static_cast<int>(hr),
+                                         "DXGI CreateTexture2D(gpuPool) failed: " + hrToString(hr));
+                }
+            }
+            ComPtr<IDXGIResource> dxgiRes;
+            if (SUCCEEDED(slot.tex.As(&dxgiRes)) && dxgiRes) {
+                dxgiRes->GetSharedHandle(&slot.sharedHandle);
+            }
         }
+        gpuPoolIdx_ = 0;
 
         return Status::Ok();
     }
@@ -1104,21 +1159,14 @@ private:
                 if (desktopRes && (!hasDesktopFrame_ || frameInfo.LastPresentTime.QuadPart != 0 ||
                                    frameInfo.AccumulatedFrames > 0)) {
                     ComPtr<ID3D11Texture2D> srcTex;
-                    if (SUCCEEDED(desktopRes.As(&srcTex)) && srcTex) {
-                        d3dContext_->CopyResource(stagingTex_.Get(), srcTex.Get());
-                        D3D11_MAPPED_SUBRESOURCE mapped{};
-                        if (SUCCEEDED(d3dContext_->Map(stagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
-                            const int32_t rowBytes = desktopW_ * 4;
-                            desktopBgra_.resize(static_cast<size_t>(rowBytes) * static_cast<size_t>(desktopH_));
-                            const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
-                            for (int32_t y = 0; y < desktopH_; ++y) {
-                                std::memcpy(desktopBgra_.data() + static_cast<size_t>(y) * rowBytes,
-                                            srcBytes + static_cast<size_t>(y) * mapped.RowPitch,
-                                            static_cast<size_t>(rowBytes));
-                            }
-                            d3dContext_->Unmap(stagingTex_.Get(), 0);
-                            hasDesktopFrame_ = true;
-                        }
+                    if (SUCCEEDED(desktopRes.As(&srcTex)) && srcTex && gpuPool_[0].tex) {
+                        // Zero-copy GPU-only path: VRAM -> VRAM copy, zero CPU readback
+                        auto& slot = gpuPool_[gpuPoolIdx_];
+                        gpuPoolIdx_ = (gpuPoolIdx_ + 1) % gpuPool_.size();
+                        d3dContext_->CopyResource(slot.tex.Get(), srcTex.Get());
+                        latestGpuHandle_ = makeD3D11GpuHandle(
+                            d3dDevice_.Get(), slot.tex.Get(), 0, PixelFormat::BGRA, slot.sharedHandle);
+                        hasDesktopFrame_ = true;
                     }
                 }
                 desktopRes.Reset();
@@ -1129,17 +1177,10 @@ private:
                 continue;
             }
 
-            if (hasDesktopFrame_ && !desktopBgra_.empty()) {
+            if (hasDesktopFrame_ && latestGpuHandle_.isValid()) {
                 const int64_t ptsUs = frameIndex * framePeriod.count();
-                const int32_t stride = desktopW_ * 4;
-                const uint8_t* outPtr = desktopBgra_.data();
-                if (config_.captureCursor && pointerVisible_ && !pointerShape_.empty()) {
-                    emitBgra_ = desktopBgra_;
-                    blendPointerOnto(emitBgra_.data(), desktopW_, desktopH_);
-                    outPtr = emitBgra_.data();
-                }
-                const auto view = RawVideoFrameView::fromPacked(
-                    PixelFormat::BGRA, outPtr, stride, desktopW_, desktopH_, ptsUs);
+                const auto view = RawVideoFrameView::fromGpu(
+                    latestGpuHandle_, desktopW_, desktopH_, ptsUs);
                 if (callback_) {
                     callback_(view, ptsUs);
                 }
@@ -1160,11 +1201,19 @@ private:
     CaptureTarget target_{};
     bool opened_{false};
 
+    struct GpuPoolSlot {
+        ComPtr<ID3D11Texture2D> tex{};
+        HANDLE sharedHandle{nullptr};
+    };
+
     ComPtr<ID3D11Device> d3dDevice_{};
     ComPtr<ID3D11DeviceContext> d3dContext_{};
     ComPtr<IDXGIOutput1> output1_{};
     ComPtr<IDXGIOutputDuplication> duplication_{};
     ComPtr<ID3D11Texture2D> stagingTex_{};
+    std::array<GpuPoolSlot, 3> gpuPool_{};
+    size_t gpuPoolIdx_{0};
+    GpuFrameHandle latestGpuHandle_{};
 
     int32_t desktopW_{0};
     int32_t desktopH_{0};

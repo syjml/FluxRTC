@@ -20,4 +20,5 @@
 #include <fluxrtc/video_codec.hpp>
 #include <fluxrtc/video_converter.hpp>
 #include <fluxrtc/video_frame.hpp>
+#include <fluxrtc/video_renderer.hpp>
 #include <fluxrtc/whip_client.hpp>

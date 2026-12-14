@@ -33,31 +33,15 @@ struct VideoEncoderConfig {
     std::string preferredEncoderName{};
 };
 
-struct EncodedVideoPacket {
-    /// Standard Annex-B bitstream (00 00 00 01 start codes). Keyframes include parameter sets.
-    std::vector<uint8_t> data{};
-    int64_t pts{0};
-    int64_t dts{0};
-    bool isKeyframe{false};
-    VideoCodec codec{VideoCodec::H264};
-
-    [[nodiscard]] VideoFrameView asFrameView(int32_t uid = 0) const noexcept {
-        return VideoFrameView{
-            .data = data,
-            .pts = pts,
-            .isKeyframe = isKeyframe,
-            .codec = codec,
-            .uid = uid,
-        };
-    }
-};
-
 struct VideoDecoderConfig {
     VideoCodec codec{VideoCodec::H264};
     PixelFormat outputFormat{PixelFormat::I420};
     int32_t threadCount{1};
     /// Optional explicit FFmpeg decoder name. Leave empty for default decoder.
     std::string preferredDecoderName{};
+    /// Prefer hardware-accelerated decoding (Windows: D3D11VA zero-copy GPU output).
+    /// Falls back automatically to software decoding when unavailable.
+    bool preferHardware{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -118,6 +102,7 @@ public:
 
     [[nodiscard]] bool isOpen() const noexcept;
     [[nodiscard]] std::string_view activeCodecName() const noexcept;
+    [[nodiscard]] bool isHardwareAccelerated() const noexcept;
     [[nodiscard]] const VideoDecoderConfig& config() const noexcept;
 
     /// Decodes an Annex-B encoded video frame (compatible with PeerCallbacks::onVideo)

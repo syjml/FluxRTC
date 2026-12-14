@@ -130,23 +130,49 @@ int main(int argc, char** argv) {
                                            ? fluxrtc::VideoCodec::H265
                                            : fluxrtc::VideoCodec::H264;
 
-    // 1. Open video & audio encoders
-    fluxrtc::VideoEncoder videoEnc;
-    fluxrtc::VideoEncoderConfig vencCfg{};
-    vencCfg.codec = vcodec;
-    vencCfg.width = width;
-    vencCfg.height = height;
-    vencCfg.fps = fps;
-    vencCfg.bitrateBps = bitrate;
-    vencCfg.gopSize = fps * 2;
-    vencCfg.preferHardware = true;
-    vencCfg.lowLatency = true;
-    if (auto st = videoEnc.open(vencCfg); !st) {
-        std::fprintf(stderr, "[capture_push] VideoEncoder::open failed: %s\n", st.message.c_str());
+    // 1. Open video & audio capture sources first so we know if the file is compressed passthrough
+    fluxrtc::VideoCapture videoCap;
+    fluxrtc::VideoCaptureConfig vcapCfg{};
+    vcapCfg.sourceType = parseVideoSource(sourceStr);
+    vcapCfg.deviceId = deviceId;
+    vcapCfg.screenBackend = parseScreenBackend(screenBackendStr);
+    vcapCfg.screenIndex = screenIndex;
+    vcapCfg.width = width;
+    vcapCfg.height = height;
+    vcapCfg.fps = fps;
+    vcapCfg.outputFormat = fluxrtc::PixelFormat::NV12;
+    if (auto st = videoCap.open(vcapCfg); !st) {
+        std::fprintf(stderr, "[capture_push] VideoCapture::open failed: %s\n", st.message.c_str());
         return 1;
     }
-    std::printf("[capture_push] VideoEncoder: %s (%dx%d @ %dfps, %d bps)\n",
-                std::string(videoEnc.activeCodecName()).c_str(), width, height, fps, bitrate);
+    const bool isCompressedPassthrough =
+        (videoCap.resolvedDataType() == fluxrtc::CaptureDataType::Compressed);
+    const fluxrtc::VideoCodec effectiveVCodec = isCompressedPassthrough ? videoCap.compressedCodec() : vcodec;
+    std::printf("[capture_push] VideoCapture: %s (dataType=%s)\n",
+                std::string(videoCap.activeBackendName()).c_str(),
+                isCompressedPassthrough ? "compressed_passthrough" : "raw_frame");
+
+    // 2. Open video encoder (only needed when capture delivers RawFrame) & audio encoder
+    fluxrtc::VideoEncoder videoEnc;
+    if (!isCompressedPassthrough) {
+        fluxrtc::VideoEncoderConfig vencCfg{};
+        vencCfg.codec = effectiveVCodec;
+        vencCfg.width = width;
+        vencCfg.height = height;
+        vencCfg.fps = fps;
+        vencCfg.bitrateBps = bitrate;
+        vencCfg.gopSize = fps * 2;
+        vencCfg.preferHardware = true;
+        vencCfg.lowLatency = true;
+        if (auto st = videoEnc.open(vencCfg); !st) {
+            std::fprintf(stderr, "[capture_push] VideoEncoder::open failed: %s\n", st.message.c_str());
+            return 1;
+        }
+        std::printf("[capture_push] VideoEncoder: %s (%dx%d @ %dfps, %d bps)\n",
+                    std::string(videoEnc.activeCodecName()).c_str(), width, height, fps, bitrate);
+    } else {
+        std::printf("[capture_push] VideoEncoder: bypassed (direct compressed bitstream passthrough)\n");
+    }
 
     fluxrtc::AudioEncoder audioEnc;
     fluxrtc::AudioEncoderConfig aencCfg{};
@@ -161,23 +187,6 @@ int main(int argc, char** argv) {
     }
     std::printf("[capture_push] AudioEncoder: %s (48000Hz 2ch 20ms)\n",
                 std::string(audioEnc.activeCodecName()).c_str());
-
-    // 2. Open video & audio capture sources
-    fluxrtc::VideoCapture videoCap;
-    fluxrtc::VideoCaptureConfig vcapCfg{};
-    vcapCfg.sourceType = parseVideoSource(sourceStr);
-    vcapCfg.deviceId = deviceId;
-    vcapCfg.screenBackend = parseScreenBackend(screenBackendStr);
-    vcapCfg.screenIndex = screenIndex;
-    vcapCfg.width = width;
-    vcapCfg.height = height;
-    vcapCfg.fps = fps;
-    vcapCfg.outputFormat = fluxrtc::PixelFormat::I420;
-    if (auto st = videoCap.open(vcapCfg); !st) {
-        std::fprintf(stderr, "[capture_push] VideoCapture::open failed: %s\n", st.message.c_str());
-        return 1;
-    }
-    std::printf("[capture_push] VideoCapture: %s\n", std::string(videoCap.activeBackendName()).c_str());
 
     fluxrtc::AudioCapture audioCap;
     fluxrtc::AudioCaptureConfig acapCfg{};
@@ -205,7 +214,7 @@ int main(int argc, char** argv) {
     pubCfg.localPort = 18100;
     pubCfg.enableAudio = true;
     pubCfg.enableVideo = true;
-    pubCfg.video.codec = vcodec;
+    pubCfg.video.codec = effectiveVCodec;
     pubCfg.video.width = width;
     pubCfg.video.height = height;
     pubCfg.video.fps = fps;
@@ -214,7 +223,11 @@ int main(int argc, char** argv) {
     StateWaiter pubWaiter;
     fluxrtc::PeerCallbacks pubCb{};
     pubCb.onConnectionStateChange = [&](fluxrtc::ConnectionState s) { pubWaiter.set(s); };
-    pubCb.onKeyframeRequest = [&](uint32_t) { videoEnc.requestKeyframe(); };
+    pubCb.onKeyframeRequest = [&](uint32_t) {
+        if (videoEnc.isOpen()) {
+            videoEnc.requestKeyframe();
+        }
+    };
 
     fluxrtc::PeerConnection publisher(pubCfg, std::move(pubCb));
 
@@ -232,8 +245,8 @@ int main(int argc, char** argv) {
     const bool loopbackMode = whipUrl.empty();
     if (loopbackMode) {
         fluxrtc::VideoDecoderConfig vdecCfg{};
-        vdecCfg.codec = vcodec;
-        vdecCfg.outputFormat = fluxrtc::PixelFormat::I420;
+        vdecCfg.codec = effectiveVCodec;
+        vdecCfg.outputFormat = fluxrtc::PixelFormat::NV12;
         if (auto st = videoDec.open(vdecCfg); !st) {
             std::fprintf(stderr, "[capture_push] VideoDecoder::open failed: %s\n", st.message.c_str());
             return 1;
@@ -323,10 +336,16 @@ int main(int argc, char** argv) {
     std::mutex encVideoMutex;
     std::mutex encAudioMutex;
 
-    if (auto st = videoCap.start([&](const fluxrtc::RawVideoFrameView& raw) {
+    if (auto st = videoCap.start([&](const fluxrtc::CapturedVideoData& item) {
+            if (item.isCompressed()) {
+                if (publisher.sendVideo(item.packet->data, item.packet->pts).ok()) {
+                    txVideoPkts.fetch_add(1, std::memory_order_relaxed);
+                }
+                return;
+            }
             std::lock_guard<std::mutex> lock(encVideoMutex);
             std::vector<fluxrtc::EncodedVideoPacket> pkts;
-            if (videoEnc.encode(raw, pkts).ok()) {
+            if (videoEnc.encode(item.rawFrame, pkts).ok()) {
                 for (const auto& pkt : pkts) {
                     if (publisher.sendVideo(pkt.data, pkt.pts).ok()) {
                         txVideoPkts.fetch_add(1, std::memory_order_relaxed);

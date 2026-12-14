@@ -9,13 +9,20 @@
 ### 1. 媒体处理管线
 - **音视频采集**（`VideoCapture` / `AudioCapture`）
   - 支持摄像头、桌面屏幕/窗口、麦克风、本地媒体文件/网络流，以及内置 `Synthetic` 合成测试源。
-  - Windows 原生桌面采集支持 **WGC**（Windows Graphics Capture）、**DXGI**（Desktop Duplication）与 **GDI**（`BitBlt` / `PrintWindow`）三种后端，通过 `ScreenCaptureBackend` 枚举精确选择（传哪种用哪种，`Default` 按 `WGC → DXGI → GDI` 回退），并通过 `screenIndex`（默认 `0`）或 `windowHandle` 指定目标。
-  - 提供跨平台设备枚举（macOS：`AVFoundation` / `CoreGraphics`；Windows：`dshow` / `EnumDisplayMonitors`；Linux：`v4l2` / `x11grab` / `pulse` / `alsa`）。
+  - **Windows 原生零拷贝采集（无需手动开关）**：
+    - 桌面采集支持 **WGC**（Windows Graphics Capture）、**DXGI**（Desktop Duplication）与 **GDI**（`BitBlt` / `PrintWindow`）三种后端，通过 `ScreenCaptureBackend` 枚举精确选择，并通过 `screenIndex`（默认 `0`）或 `windowHandle` 指定目标；WGC / DXGI 默认直接输出 D3D11 显存零拷贝纹理。
+    - 摄像头采集优先使用 **Media Foundation（`IMFSourceReader` + `IMFDXGIDeviceManager`）**，硬件支持时自动零拷贝输出 D3D11 纹理，不支持时自动降级到 **DirectShow（`dshow`）**。
+  - **统一本地文件数据类型（`CaptureDataType` / `CapturedVideoData`）**：
+    - MP4 / MKV / FLV / `.h264` / `.h265` 等压缩文件默认走 **解封装直通（`Compressed`）**，免解码、免重编码直接产出标准 4 字节 Annex-B 码流发送。
+    - `.yuv` / `.nv12` / `.rgba` / `.bgra` 等原始像素文件自动识别为 **`RawFrame`** 逐帧读取，进入编码管线。
+  - 提供跨平台设备枚举（macOS：`AVFoundation` / `CoreGraphics`；Windows：`Media Foundation` / `EnumDisplayMonitors`；Linux：`v4l2` / `x11grab` / `pulse` / `alsa`）。
 - **像素格式转换、缩放与旋转**（`RawVideoFrame` / `VideoConverter`）
-  - 基于多平面视图与任意自定义 stride 设计，支持 `I420`、`YV12`、`NV12`、`NV21`、`YUY2`、`RGB24`、`BGR24`、`RGBA`、`BGRA`、`ARGB` 共 10 种格式互转、缩放与 0°/90°/180°/270° 旋转。
+  - 基于多平面视图与任意自定义 stride 设计，支持 `I420`、`YV12`、`NV12`、`NV21`、`YUY2`、`RGB24`、`BGR24`、`RGBA`、`BGRA`、`ARGB` 共 10 种格式互转、缩放与 0°/90°/180°/270° 旋转，同时扩展支持 GPU 零拷贝纹理句柄（`GpuFrameHandle`：`D3D11Texture` / `CVPixelBuffer`）。
 - **音视频编解码**（`VideoEncoder` / `VideoDecoder` / `AudioEncoder` / `AudioDecoder`）
-  - 视频支持 H.264 / H.265，优先使用平台硬件加速（`VideoToolbox`、`NVENC`、`QSV`、`AMF`、`MediaFoundation`、`MediaCodec`、`VAAPI`）并支持自动回退软件编解码，统一输出带参数集的 4 字节 Annex-B 码流。
+  - 视频支持 H.264 / H.265，Windows 下优先使用原生 **Media Foundation D3D11（`IMFDXGIDeviceManager`）零拷贝硬件编码** 与 **FFmpeg D3D11VA 零拷贝硬件解码**，跨平台支持 `VideoToolbox`、`NVENC`、`QSV`、`AMF`、`MediaCodec`、`VAAPI` 并自动回退软件编解码，统一输出带参数集的 4 字节 Annex-B 码流。
   - 音频支持 `Opus` / `G.711` / `AAC`，内置重采样与 FIFO 定长帧切片。
+- **多后端硬件视频渲染**（`VideoRenderer`）
+  - 支持通过 `VideoRendererBackend` 枚举切换 **D3D11**（Windows `IDXGISwapChain1` + `ID3D11VideoProcessor` 零拷贝）、**OpenGL**（Windows WGL + `WGL_NV_DX_interop2` 零拷贝）与 **Metal**（Apple `CAMetalLayer` + `CVMetalTextureCache` 零拷贝），并兼容常规 CPU 原始帧自动上传与 `AspectFit` / `AspectFill` / `Stretch` 缩放模式。
 - **低延迟音频播放**（`AudioPlayer`）
   - 支持原生系统音频输出（macOS CoreAudio `AudioQueue`）及定时 `CallbackSink` 后端，内置重采样、音量与静音控制、欠载静音补帧和 `maxBufferMs` 延迟上限控制。
 
@@ -48,10 +55,11 @@
 | `export.hpp` | `FLUX_API` | 跨平台动态库符号导入/导出宏 |
 | `types.hpp` | `Status`、`Result<T>`、`PeerConfig`、`PeerCallbacks`、`VideoFrameView`、`AudioFrameView` | 核心类型、状态码与回调定义 |
 | `annexb.hpp` | `AnnexBScanner`、`normalizeAnnexB4`、`extractParameterSets` | 零分配 Annex-B NALU 解析与规范化工具 |
-| `video_frame.hpp` | `PixelFormat`、`RawVideoFrameView`、`RawVideoFrame` | 多平面原始视频帧视图与容器 |
+| `video_frame.hpp` | `PixelFormat`、`GpuFrameHandle`、`RawVideoFrameView`、`RawVideoFrame` | 多平面 CPU 帧与零拷贝 GPU 纹理帧统一视图与容器 |
 | `video_converter.hpp` | `VideoConverter` | 像素格式转换、缩放、旋转、一步转换缩放 |
-| `video_codec.hpp` | `VideoEncoder`、`VideoDecoder` | H.264 / H.265 软硬件编解码 |
-| `video_capture.hpp` | `VideoCapture`、`VideoCaptureConfig`、`ScreenCaptureBackend` | 摄像头 / 桌面（WGC、DXGI、GDI）/ 文件 / 合成源采集与设备枚举 |
+| `video_codec.hpp` | `VideoEncoder`、`VideoDecoder` | H.264 / H.265 零拷贝硬件与软件编解码 |
+| `video_capture.hpp` | `VideoCapture`、`CaptureDataType`、`CapturedVideoData`、`ScreenCaptureBackend` | 摄像头（MF 零拷贝 / DShow）/ 桌面（WGC、DXGI、GDI）/ 文件（压缩直通 & 原始像素）/ 合成源采集 |
+| `video_renderer.hpp` | `VideoRenderer`、`VideoRendererBackend`、`VideoRendererConfig` | 多后端零拷贝硬件渲染（D3D11 / OpenGL / Metal）与 CPU 帧渲染 |
 | `audio_frame.hpp` | `AudioSampleFormat`、`RawAudioFrameView`、`RawAudioFrame` | 原始 PCM 音频帧视图与容器 |
 | `audio_codec.hpp` | `AudioEncoder`、`AudioDecoder` | Opus / G.711 / AAC 音频编解码 |
 | `audio_capture.hpp` | `AudioCapture` | 麦克风 / 文件 / 合成源音频采集与设备枚举 |
@@ -91,7 +99,7 @@ fluxrtc::connectSignaling(pusher, "http://127.0.0.1:1985/rtc/v1/whip/?app=live&s
 
 fluxrtc::VideoCapture capture;
 capture.open({.sourceType = fluxrtc::VideoSourceType::Camera, .width = 1280, .height = 720, .fps = 30});
-// 如需在 Windows 下采集桌面屏幕，可显式指定后端枚举（WGC / DXGI / GDI / Default）与屏幕索引（默认 0）：
+// Windows 下采集桌面屏幕（WGC / DXGI 自动零拷贝）或读取本地文件（MP4 自动压缩直通，YUV/RGBA 自动输出原始帧）：
 // capture.open({
 //     .sourceType = fluxrtc::VideoSourceType::Screen,
 //     .width = 1280,
@@ -99,6 +107,13 @@ capture.open({.sourceType = fluxrtc::VideoSourceType::Camera, .width = 1280, .he
 //     .fps = 30,
 //     .screenBackend = fluxrtc::ScreenCaptureBackend::WGC,
 //     .screenIndex = 0,
+// });
+// capture.start([&](const fluxrtc::CapturedVideoData& item) {
+//     if (item.isCompressed()) {
+//         pusher.sendVideo(item.packet->data, item.packet->pts); // MP4/H.264/H.265 直接透传，无需重编码
+//     } else {
+//         // GPU 零拷贝纹理或 CPU 原始帧进入 VideoEncoder
+//     }
 // });
 capture.start([&](const fluxrtc::RawVideoFrameView& raw) {
     std::vector<fluxrtc::EncodedVideoPacket> packets;
@@ -116,7 +131,17 @@ capture.start([&](const fluxrtc::RawVideoFrameView& raw) {
 #include <fluxrtc/fluxrtc.hpp>
 
 fluxrtc::VideoDecoder vdec;
-vdec.open({.codec = fluxrtc::VideoCodec::H264, .outputFormat = fluxrtc::PixelFormat::BGRA});
+vdec.open({
+    .codec = fluxrtc::VideoCodec::H264,
+    .preferHardware = true, // Windows D3D11VA 默认直接零拷贝输出显存纹理，失败自动回退软解
+});
+
+fluxrtc::VideoRenderer renderer;
+renderer.open({
+    .backend = fluxrtc::VideoRendererBackend::D3D11, // 或 OpenGL / Metal / Default
+    .nativeWindow = reinterpret_cast<uintptr_t>(hwnd),
+    .scaleMode = fluxrtc::RenderScaleMode::AspectFit,
+});
 
 fluxrtc::AudioDecoder adec;
 adec.open({.codec = fluxrtc::AudioCodec::Opus, .outputSampleRate = 48000, .outputChannels = 2});
@@ -132,7 +157,9 @@ fluxrtc::PeerCallbacks pullCbs{};
 pullCbs.onVideo = [&](const fluxrtc::VideoFrameView& frame) {
     std::vector<fluxrtc::RawVideoFrame> decoded;
     if (vdec.decode(frame, decoded).ok()) {
-        // 将解码后的 BGRA RawVideoFrame 提交到渲染层
+        for (const auto& f : decoded) {
+            renderer.render(f.view()); // GPU 帧直通零拷贝渲染，CPU 帧自动上传
+        }
     }
 };
 pullCbs.onAudio = [&](const fluxrtc::AudioFrameView& frame) {
@@ -211,8 +238,11 @@ $BUILD/examples/flux_capture_push --source synthetic --codec h265 --seconds 3
 # 摄像头实时推流至 WHIP 服务器
 $BUILD/examples/flux_capture_push --source camera --codec h264 --url http://127.0.0.1:1985/rtc/v1/whip/?app=live&stream=cam
 
-# Windows 桌面采集（通过 --screen-backend 选择 wgc / dxgi / gdi / default，--screen 选择第几块屏，默认 0）
+# Windows 桌面自动零拷贝采集推流（--screen-backend wgc|dxgi|gdi，--screen 选择第几块屏，默认 0）
 $BUILD/examples/flux_capture_push --source screen --screen 0 --screen-backend wgc --codec h264 --seconds 3
+
+# 本地压缩文件免解码直通推流（自动解封装输出 Annex-B，不经过编码器）
+$BUILD/examples/flux_capture_push --source file --device examples/media/sample.h264 --seconds 3
 
 # H.264 / H.265 裸码流逐比特一致本地推拉回环校验
 $BUILD/examples/flux_loopback --file examples/media/sample.h264 --codec h264 --frames 150
@@ -247,7 +277,7 @@ FluxRTC/
 
 ---
 
-## 单元测试（15 项 CTest）
+## 单元测试（16 项 CTest）
 
 | 测试目标 | 覆盖内容 |
 |---|---|
@@ -263,6 +293,7 @@ FluxRTC/
 | `fluxrtc_video_converter` | 10 种 YUV/RGB 格式互转、自定义 stride、缩放与旋转 |
 | `fluxrtc_codec` | H.264 / H.265 软硬件编解码、Opus 重采样/FIFO 切片与 G.711 |
 | `fluxrtc_capture` | 设备枚举、合成源/文件源采集、Windows 桌面采集（WGC/DXGI/GDI）与实时采集编码管线 |
+| `fluxrtc_zero_copy_pipeline` | Windows WGC/DXGI 零拷贝采集 → MF D3D11 硬编 → D3D11VA 硬解 → D3D11/OpenGL 零拷贝渲染闭环 |
 | `fluxrtc_audio_player` | CoreAudio / CallbackSink 音频播放、重采样、音量/静音与延迟上限 |
 | `fluxrtc_internal_utils` | `IniFile`、日志、`PeriodicTimer`、`WorkerThread` |
 | `fluxrtc_access_unit_reader` | Annex-B 裸码流按帧读取器 |

@@ -7,9 +7,18 @@
 #include <fluxrtc/annexb.hpp>
 #include <fluxrtc/video_converter.hpp>
 
+#if defined(_WIN32)
+#include "WinD3D11Context.hpp"
+#include "WinMfEncoder.hpp"
+#endif
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext.h>
+#if defined(_WIN32)
+#include <libavutil/hwcontext_d3d11va.h>
+#endif
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixfmt.h>
@@ -363,6 +372,10 @@ struct VideoEncoder::Impl {
     CodecCtxPtr ctx{};
     FramePtr frame{};
     PacketPtr packet{};
+#if defined(_WIN32)
+    std::unique_ptr<detail::WinMfVideoEncoder> winMf{};
+    RawVideoFrame gpuReadbackScratch{};
+#endif
     std::string activeName{};
     bool hardwareAccelerated{false};
     AVPixelFormat inputAvFmt{AV_PIX_FMT_YUV420P};
@@ -372,6 +385,13 @@ struct VideoEncoder::Impl {
     int64_t nextAutoPts{0};
 
     void reset() noexcept {
+#if defined(_WIN32)
+        if (winMf) {
+            winMf->close();
+            winMf.reset();
+        }
+        gpuReadbackScratch.reset();
+#endif
         ctx.reset();
         frame.reset();
         packet.reset();
@@ -515,6 +535,21 @@ Status VideoEncoder::open(const VideoEncoderConfig& config) {
         return impl_->tryOpenCodec(codec, config);
     }
 
+#if defined(_WIN32)
+    // 1b. Native Windows Media Foundation D3D11 zero-copy hardware encoder
+    if (config.preferHardware &&
+        (config.codec == VideoCodec::H264 || config.codec == VideoCodec::H265)) {
+        auto mf = std::make_unique<detail::WinMfVideoEncoder>();
+        if (mf->open(config).ok()) {
+            impl_->config = config;
+            impl_->activeName = std::string(mf->activeCodecName());
+            impl_->hardwareAccelerated = true;
+            impl_->winMf = std::move(mf);
+            return Status::Ok();
+        }
+    }
+#endif
+
     // 2. Ordered hardware/software candidate list with automatic fallback
     std::string lastError = "No available FFmpeg video encoder found";
     const auto candidates = candidateEncoderNames(config.codec, config.preferHardware);
@@ -549,6 +584,11 @@ void VideoEncoder::close() noexcept {
 }
 
 bool VideoEncoder::isOpen() const noexcept {
+#if defined(_WIN32)
+    if (impl_ && impl_->winMf && impl_->winMf->isOpen()) {
+        return true;
+    }
+#endif
     return impl_ && impl_->ctx != nullptr;
 }
 
@@ -567,6 +607,11 @@ const VideoEncoderConfig& VideoEncoder::config() const noexcept {
 
 void VideoEncoder::requestKeyframe() noexcept {
     if (impl_) {
+#if defined(_WIN32)
+        if (impl_->winMf) {
+            impl_->winMf->requestKeyframe();
+        }
+#endif
         impl_->forceKeyframe.store(true, std::memory_order_relaxed);
     }
 }
@@ -579,6 +624,11 @@ Status VideoEncoder::setBitrate(int32_t bitrateBps) {
         return Status::Error(-1, "Bitrate must be positive");
     }
     impl_->config.bitrateBps = bitrateBps;
+#if defined(_WIN32)
+    if (impl_->winMf && impl_->winMf->isOpen()) {
+        return impl_->winMf->setBitrate(bitrateBps);
+    }
+#endif
     impl_->ctx->bit_rate = bitrateBps;
     impl_->ctx->rc_max_rate = bitrateBps;
     impl_->ctx->rc_buffer_size = bitrateBps;
@@ -594,6 +644,33 @@ Status VideoEncoder::encode(const RawVideoFrameView& input,
         return Status::Error(-1, "Invalid input RawVideoFrameView");
     }
 
+#if defined(_WIN32)
+    if (impl_->winMf && impl_->winMf->isOpen()) {
+        RawVideoFrameView mfView = input;
+        if (mfView.pts == 0 && impl_->nextAutoPts != 0) {
+            mfView.pts = impl_->nextAutoPts * (1'000'000LL / std::max(1, impl_->config.fps));
+        }
+        ++impl_->nextAutoPts;
+        return impl_->winMf->encode(mfView, outPackets);
+    }
+
+    // Transparent GPU -> CPU fallback when FFmpeg software/non-zero-copy encoder receives a GPU frame
+    RawVideoFrameView cpuInput = input;
+    if (input.isGpu()) {
+        if (auto st = detail::downloadD3D11TextureToCpu(
+                input.gpu, input.width, input.height, impl_->inputFluxFmt, impl_->gpuReadbackScratch); !st) {
+            return st;
+        }
+        impl_->gpuReadbackScratch.setPts(input.pts);
+        cpuInput = impl_->gpuReadbackScratch.view();
+    }
+#else
+    const RawVideoFrameView& cpuInput = input;
+    if (cpuInput.isGpu()) {
+        return Status::Error(-1, "GPU zero-copy frame encoding is not supported by the active encoder");
+    }
+#endif
+
     const int wrRet = av_frame_make_writable(impl_->frame.get());
     if (wrRet < 0) {
         return Status::Error(wrRet, "av_frame_make_writable failed: " + ffErrorString(wrRet));
@@ -604,21 +681,21 @@ Status VideoEncoder::encode(const RawVideoFrameView& input,
         dstView = MutableRawVideoFrameView::fromNV12(
             impl_->frame->data[0], impl_->frame->linesize[0],
             impl_->frame->data[1], impl_->frame->linesize[1],
-            impl_->config.width, impl_->config.height, input.pts);
+            impl_->config.width, impl_->config.height, cpuInput.pts);
     } else {
         dstView = MutableRawVideoFrameView::fromI420(
             impl_->frame->data[0], impl_->frame->linesize[0],
             impl_->frame->data[1], impl_->frame->linesize[1],
             impl_->frame->data[2], impl_->frame->linesize[2],
-            impl_->config.width, impl_->config.height, input.pts);
+            impl_->config.width, impl_->config.height, cpuInput.pts);
     }
 
-    Status convStatus = VideoConverter::convertAndScale(input, dstView, ScaleFilter::Bilinear);
+    Status convStatus = VideoConverter::convertAndScale(cpuInput, dstView, ScaleFilter::Bilinear);
     if (!convStatus.ok()) {
         return convStatus;
     }
 
-    impl_->frame->pts = (input.pts != 0 || impl_->nextAutoPts == 0) ? input.pts : impl_->nextAutoPts;
+    impl_->frame->pts = (cpuInput.pts != 0 || impl_->nextAutoPts == 0) ? cpuInput.pts : impl_->nextAutoPts;
     ++impl_->nextAutoPts;
 
     if (impl_->forceKeyframe.exchange(false, std::memory_order_relaxed)) {
@@ -640,6 +717,11 @@ Status VideoEncoder::flush(std::vector<EncodedVideoPacket>& outPackets) {
     if (!isOpen()) {
         return Status::Error(-1, "VideoEncoder is not open");
     }
+#if defined(_WIN32)
+    if (impl_->winMf && impl_->winMf->isOpen()) {
+        return impl_->winMf->flush(outPackets);
+    }
+#endif
     const int ret = avcodec_send_frame(impl_->ctx.get(), nullptr);
     if (ret < 0 && ret != AVERROR_EOF) {
         return Status::Error(ret, "avcodec_send_frame(flush) failed: " + ffErrorString(ret));
@@ -654,25 +736,76 @@ struct VideoDecoder::Impl {
     VideoDecoderConfig config{};
     CodecCtxPtr ctx{};
     FramePtr frame{};
+    FramePtr swFrame{};
     PacketPtr packet{};
     SwsPtr sws{};
+    AVBufferRef* hwDeviceCtx{nullptr};
+    AVPixelFormat hwPixFmt{AV_PIX_FMT_NONE};
+    bool hardwareAccelerated{false};
     int32_t swsSrcW{0};
     int32_t swsSrcH{0};
     AVPixelFormat swsSrcFmt{AV_PIX_FMT_NONE};
     std::string activeName{};
 
+    ~Impl() { reset(); }
+
     void reset() noexcept {
         ctx.reset();
         frame.reset();
+        swFrame.reset();
         packet.reset();
         sws.reset();
+        if (hwDeviceCtx) {
+            av_buffer_unref(&hwDeviceCtx);
+            hwDeviceCtx = nullptr;
+        }
+        hwPixFmt = AV_PIX_FMT_NONE;
+        hardwareAccelerated = false;
         swsSrcW = 0;
         swsSrcH = 0;
         swsSrcFmt = AV_PIX_FMT_NONE;
         activeName.clear();
     }
 
+    static AVPixelFormat selectHwFormat(AVCodecContext* avctx, const AVPixelFormat* pixFmts) {
+        const auto* self = static_cast<const Impl*>(avctx->opaque);
+        if (self && self->hwPixFmt != AV_PIX_FMT_NONE) {
+            for (const AVPixelFormat* p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
+                if (*p == self->hwPixFmt) {
+                    return *p;
+                }
+            }
+        }
+        // Fallback to first available software format
+        for (const AVPixelFormat* p = pixFmts; *p != AV_PIX_FMT_NONE; ++p) {
+            if (*p != AV_PIX_FMT_D3D11 && *p != AV_PIX_FMT_DXVA2_VLD && *p != AV_PIX_FMT_VIDEOTOOLBOX) {
+                return *p;
+            }
+        }
+        return pixFmts ? pixFmts[0] : AV_PIX_FMT_NONE;
+    }
+
     Status convertDecodedFrame(const AVFrame* avf, RawVideoFrame& out) {
+#if defined(_WIN32)
+        if (avf->format == AV_PIX_FMT_D3D11) {
+            // Hardware D3D11VA decode always outputs zero-copy GPU texture directly (no CPU readback).
+            AVFrame* cloned = av_frame_clone(avf);
+            if (!cloned) {
+                return Status::Error(-1, "av_frame_clone failed for D3D11VA zero-copy frame");
+            }
+            std::shared_ptr<void> owner(cloned, [](void* p) {
+                AVFrame* f = static_cast<AVFrame*>(p);
+                av_frame_free(&f);
+            });
+            auto* tex = reinterpret_cast<ID3D11Texture2D*>(cloned->data[0]);
+            const uint32_t slice = static_cast<uint32_t>(reinterpret_cast<intptr_t>(cloned->data[1]));
+            auto* dev = detail::SharedD3D11Context::instance().device();
+            auto gpuHandle = detail::makeD3D11GpuHandle(
+                dev, tex, slice, PixelFormat::NV12, nullptr, std::move(owner));
+            out = RawVideoFrame::fromGpu(std::move(gpuHandle), avf->width, avf->height, avf->pts);
+            return Status::Ok();
+        }
+#endif
         const int32_t w = avf->width;
         const int32_t h = avf->height;
         const PixelFormat dstFmt = config.outputFormat;
@@ -786,14 +919,66 @@ Status VideoDecoder::open(const VideoDecoderConfig& config) {
     c->thread_count = config.threadCount > 0 ? config.threadCount : 1;
     c->flags |= AV_CODEC_FLAG_LOW_DELAY;
 
+#if defined(_WIN32)
+    AVBufferRef* hwDevRef = nullptr;
+    AVPixelFormat chosenHwFmt = AV_PIX_FMT_NONE;
+    if (config.preferHardware) {
+        bool supportsD3D11 = false;
+        for (int i = 0;; ++i) {
+            const AVCodecHWConfig* hwCfg = avcodec_get_hw_config(codec, i);
+            if (!hwCfg) break;
+            if ((hwCfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) &&
+                hwCfg->device_type == AV_HWDEVICE_TYPE_D3D11VA &&
+                hwCfg->pix_fmt == AV_PIX_FMT_D3D11) {
+                supportsD3D11 = true;
+                break;
+            }
+        }
+        if (supportsD3D11) {
+            auto& sharedD3D = detail::SharedD3D11Context::instance();
+            if (sharedD3D.ensure().ok() && sharedD3D.device()) {
+                hwDevRef = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_D3D11VA);
+                if (hwDevRef) {
+                    auto* hwDevCtx = reinterpret_cast<AVHWDeviceContext*>(hwDevRef->data);
+                    auto* d3d11HwCtx = reinterpret_cast<AVD3D11VADeviceContext*>(hwDevCtx->hwctx);
+                    d3d11HwCtx->device = sharedD3D.device();
+                    d3d11HwCtx->device->AddRef();
+                    if (av_hwdevice_ctx_init(hwDevRef) >= 0) {
+                        c->hw_device_ctx = av_buffer_ref(hwDevRef);
+                        c->opaque = impl_.get();
+                        c->get_format = &Impl::selectHwFormat;
+                        chosenHwFmt = AV_PIX_FMT_D3D11;
+                    } else {
+                        av_buffer_unref(&hwDevRef);
+                        hwDevRef = nullptr;
+                    }
+                }
+            }
+        }
+    }
+    impl_->hwPixFmt = chosenHwFmt;
+#endif
+
     const int ret = avcodec_open2(c.get(), codec, nullptr);
     if (ret < 0) {
+#if defined(_WIN32)
+        if (hwDevRef) {
+            av_buffer_unref(&hwDevRef);
+        }
+        impl_->hwPixFmt = AV_PIX_FMT_NONE;
+#endif
         return Status::Error(ret, "avcodec_open2(decoder) failed: " + ffErrorString(ret));
     }
 
     FramePtr f(av_frame_alloc());
     PacketPtr p(av_packet_alloc());
     if (!f || !p) {
+#if defined(_WIN32)
+        if (hwDevRef) {
+            av_buffer_unref(&hwDevRef);
+        }
+        impl_->hwPixFmt = AV_PIX_FMT_NONE;
+#endif
         return Status::Error(-1, "Failed to allocate decoder AVFrame/AVPacket");
     }
 
@@ -801,7 +986,16 @@ Status VideoDecoder::open(const VideoDecoderConfig& config) {
     impl_->frame = std::move(f);
     impl_->packet = std::move(p);
     impl_->config = config;
+#if defined(_WIN32)
+    impl_->hwDeviceCtx = hwDevRef;
+    impl_->hardwareAccelerated = (chosenHwFmt != AV_PIX_FMT_NONE);
+    impl_->activeName = impl_->hardwareAccelerated
+                            ? (std::string(codec->name ? codec->name : "") + "_d3d11va")
+                            : (codec->name ? std::string(codec->name) : std::string{});
+#else
+    impl_->hardwareAccelerated = false;
     impl_->activeName = codec->name ? codec->name : "";
+#endif
     return Status::Ok();
 }
 
@@ -817,6 +1011,10 @@ bool VideoDecoder::isOpen() const noexcept {
 
 std::string_view VideoDecoder::activeCodecName() const noexcept {
     return impl_ ? std::string_view(impl_->activeName) : std::string_view{};
+}
+
+bool VideoDecoder::isHardwareAccelerated() const noexcept {
+    return impl_ && impl_->hardwareAccelerated;
 }
 
 const VideoDecoderConfig& VideoDecoder::config() const noexcept {

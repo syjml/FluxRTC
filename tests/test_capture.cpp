@@ -17,7 +17,9 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -162,6 +164,144 @@ void testVideoCaptureFromMediaFile() {
 
     cap.close();
 #endif
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Local file capture: Compressed passthrough (no re-encode) & Raw pixel file (YUV / RGBA)
+// ---------------------------------------------------------------------------
+void testFileCaptureDataTypes() {
+#ifdef FLUX_SAMPLE_H264_PATH
+    // Part A: Compressed H.264 bitstream -> demux passthrough without decode/re-encode
+    {
+        VideoCapture cap;
+        VideoCaptureConfig cfg{};
+        cfg.sourceType = VideoSourceType::FileOrUrl;
+        cfg.deviceId = FLUX_SAMPLE_H264_PATH;
+        cfg.fps = 60;
+        cfg.loopFile = true;
+        // dataType defaults to Auto -> automatically resolves to Compressed passthrough
+
+        FLUX_CHECK(cap.open(cfg).ok());
+        FLUX_CHECK(cap.resolvedDataType() == CaptureDataType::Compressed);
+        FLUX_CHECK(cap.compressedCodec() == VideoCodec::H264);
+        FLUX_CHECK(cap.activeBackendName() == "demux_passthrough");
+
+        VideoDecoder dec;
+        VideoDecoderConfig decCfg{};
+        decCfg.codec = VideoCodec::H264;
+        FLUX_CHECK(dec.open(decCfg).ok());
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        int pktCount = 0;
+        int decodedFrames = 0;
+
+        FLUX_CHECK(cap.start([&](const CapturedVideoData& item) {
+            FLUX_CHECK(item.isCompressed());
+            FLUX_CHECK(!item.packet->data.empty());
+            FLUX_CHECK(item.packet->codec == VideoCodec::H264);
+            std::vector<RawVideoFrame> out;
+            FLUX_CHECK(dec.decode(item.packet->asFrameView(), out).ok());
+            std::lock_guard<std::mutex> lock(mtx);
+            ++pktCount;
+            decodedFrames += static_cast<int>(out.size());
+            if (pktCount >= 6 && decodedFrames >= 2) {
+                cv.notify_all();
+            }
+        }).ok());
+
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            FLUX_CHECK(cv.wait_for(lock, 4s, [&] { return pktCount >= 6 && decodedFrames >= 2; }));
+        }
+        cap.close();
+        dec.close();
+        std::cout << "[info] compressed file passthrough: pkts=" << pktCount
+                  << " decoded=" << decodedFrames << "\n";
+    }
+#endif
+
+    // Part B: Unframed raw pixel files (.yuv I420 and .rgba) -> RawFrame -> encode
+    {
+        const std::string yuvPath = "flux_test_raw_160x120.yuv";
+        const std::string rgbaPath = "flux_test_raw_160x120.rgba";
+
+        {
+            RawVideoFrame f = RawVideoFrame::create(PixelFormat::I420, 160, 120);
+            std::fill(f.mutableBytes().begin(), f.mutableBytes().end(), uint8_t{128});
+            std::ofstream ofs(yuvPath, std::ios::binary);
+            FLUX_CHECK(ofs.is_open());
+            ofs.write(reinterpret_cast<const char*>(f.bytes().data()),
+                      static_cast<std::streamsize>(f.bytes().size()));
+            ofs.write(reinterpret_cast<const char*>(f.bytes().data()),
+                      static_cast<std::streamsize>(f.bytes().size()));
+        }
+        {
+            RawVideoFrame f = RawVideoFrame::create(PixelFormat::RGBA, 160, 120);
+            std::fill(f.mutableBytes().begin(), f.mutableBytes().end(), uint8_t{200});
+            std::ofstream ofs(rgbaPath, std::ios::binary);
+            FLUX_CHECK(ofs.is_open());
+            ofs.write(reinterpret_cast<const char*>(f.bytes().data()),
+                      static_cast<std::streamsize>(f.bytes().size()));
+        }
+
+        auto verifyRawFile = [](const std::string& path) {
+            VideoCapture cap;
+            VideoCaptureConfig cfg{};
+            cfg.sourceType = VideoSourceType::FileOrUrl;
+            cfg.deviceId = path;
+            cfg.width = 160;
+            cfg.height = 120;
+            cfg.fps = 60;
+            cfg.outputFormat = PixelFormat::I420;
+            cfg.loopFile = true;
+
+            FLUX_CHECK(cap.open(cfg).ok());
+            FLUX_CHECK(cap.resolvedDataType() == CaptureDataType::RawFrame);
+            FLUX_CHECK(cap.activeBackendName() == "rawfile");
+
+            VideoEncoder enc;
+            VideoEncoderConfig encCfg{};
+            encCfg.codec = VideoCodec::H264;
+            encCfg.width = 160;
+            encCfg.height = 120;
+            encCfg.fps = 30;
+            encCfg.bitrateBps = 400'000;
+            FLUX_CHECK(enc.open(encCfg).ok());
+
+            std::mutex mtx;
+            std::condition_variable cv;
+            int rawCount = 0;
+            int encPkts = 0;
+
+            FLUX_CHECK(cap.start([&](const CapturedVideoData& item) {
+                FLUX_CHECK(item.isRawFrame());
+                FLUX_CHECK(item.rawFrame.isValid());
+                FLUX_CHECK(item.rawFrame.width == 160 && item.rawFrame.height == 120);
+                std::vector<EncodedVideoPacket> pkts;
+                FLUX_CHECK(enc.encode(item.rawFrame, pkts).ok());
+                std::lock_guard<std::mutex> lock(mtx);
+                ++rawCount;
+                encPkts += static_cast<int>(pkts.size());
+                if (rawCount >= 4 && encPkts >= 1) {
+                    cv.notify_all();
+                }
+            }).ok());
+
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                FLUX_CHECK(cv.wait_for(lock, 3s, [&] { return rawCount >= 4 && encPkts >= 1; }));
+            }
+            cap.close();
+            enc.close();
+        };
+
+        verifyRawFile(yuvPath);
+        verifyRawFile(rgbaPath);
+        std::remove(yuvPath.c_str());
+        std::remove(rgbaPath.c_str());
+        std::cout << "[info] raw pixel file capture (.yuv & .rgba -> encode) OK\n";
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -373,7 +513,8 @@ void testCaptureErrorGuards() {
 
     badV.sourceType = VideoSourceType::Synthetic;
     FLUX_CHECK(vcap.open(badV).ok());
-    FLUX_CHECK(!vcap.start(nullptr).ok());
+    FLUX_CHECK(!vcap.start(VideoCapture::FrameCallback{}).ok());
+    FLUX_CHECK(!vcap.start(VideoCapture::DataCallback{}).ok());
     vcap.close();
 
     AudioCapture acap;
@@ -467,8 +608,15 @@ void testWindowsScreenCaptureBackends() {
 
         FLUX_CHECK(cap.start([&](const RawVideoFrameView& frame) {
             FLUX_CHECK(frame.isValid());
-            FLUX_CHECK(frame.format == PixelFormat::I420);
             FLUX_CHECK(frame.width == 320 && frame.height == 180);
+            if (backend == ScreenCaptureBackend::GDI) {
+                FLUX_CHECK(!frame.isGpu());
+                FLUX_CHECK(frame.format == PixelFormat::I420);
+            } else {
+                // WGC & DXGI automatically deliver zero-copy D3D11 GPU textures
+                FLUX_CHECK(frame.isGpu());
+                FLUX_CHECK(frame.gpu.type == FrameMemoryType::D3D11Texture);
+            }
             FLUX_CHECK(frame.pts > lastPts);
             lastPts = frame.pts;
 
@@ -481,7 +629,7 @@ void testWindowsScreenCaptureBackends() {
 
         {
             std::unique_lock<std::mutex> lock(mtx);
-            FLUX_CHECK(cv.wait_for(lock, 4s, [&] { return count >= 3; }));
+            FLUX_CHECK(cv.wait_for(lock, 6s, [&] { return count >= 3; }));
         }
 
         cap.stop();
@@ -521,6 +669,7 @@ int main() {
     testDeviceEnumeration();
     testVideoCaptureSynthetic();
     testVideoCaptureFromMediaFile();
+    testFileCaptureDataTypes();
     testAudioCaptureSynthetic();
     testCaptureToCodecPipeline();
     testCaptureErrorGuards();

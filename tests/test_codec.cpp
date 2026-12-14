@@ -156,10 +156,16 @@ void testH264Roundtrip() {
     FLUX_CHECK(decoded.size() == packets.size());
 
     // Verify top-half is visibly brighter than bottom-half in decoded output
+    // (when hardware D3D11VA zero-copy is active, VideoConverter::convert reads back on demand)
     const auto& sample = decoded.back();
     FLUX_CHECK(sample.width() == 320 && sample.height() == 240);
-    FLUX_CHECK(sample.format() == PixelFormat::I420);
-    const auto sv = sample.view();
+    RawVideoFrame cpuSample;
+    RawVideoFrameView sv = sample.view();
+    if (sample.isGpu() || sample.format() != PixelFormat::I420) {
+        cpuSample = RawVideoFrame::create(PixelFormat::I420, sample.width(), sample.height(), sample.pts());
+        FLUX_CHECK(VideoConverter::convert(sample.view(), cpuSample.mutableView()).ok());
+        sv = cpuSample.view();
+    }
     const uint8_t topY = sv.data[0][40 * sv.stride[0] + 160];
     const uint8_t botY = sv.data[0][200 * sv.stride[0] + 160];
     FLUX_CHECK(topY > 150 && botY < 100);
@@ -205,6 +211,7 @@ void testH264AutoSelectRoundtrip() {
     VideoDecoderConfig decCfg{};
     decCfg.codec = VideoCodec::H264;
     decCfg.outputFormat = PixelFormat::RGB24;
+    decCfg.preferHardware = false; // Explicitly verify software CPU RGB24 output path
     FLUX_CHECK(dec.open(decCfg).ok());
 
     std::vector<RawVideoFrame> decoded;
