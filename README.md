@@ -125,7 +125,7 @@ capture.start([&](const fluxrtc::RawVideoFrameView& raw) {
 });
 ```
 
-### 2. WebRTC 拉流 → 解码 → 音频播放
+### 2. WebRTC 拉流 → 零拷贝硬解 → 视频渲染与音频播放
 
 ```cpp
 #include <fluxrtc/fluxrtc.hpp>
@@ -191,7 +191,7 @@ pusher.sendVideo(annexBBytes, ptsUs);
 项目依赖通过 `vcpkg.json` 管理，由 `ci/build.py` 统一驱动构建，产物输出在 `build/<platform>-<arch>-<config>-<compiler>/`：
 
 ```bash
-# 本机 Release 构建（默认 MbedTLS）并运行全部 15 项 CTest 测试
+# 本机 Release 构建（默认 MbedTLS）并运行全部 16 项 CTest 测试
 python3 ci/build.py --vcpkg-root /path/to/vcpkg --run-tests
 
 # 本机 Debug 构建（切换 OpenSSL）并运行测试
@@ -266,13 +266,13 @@ FluxRTC/
 │   └── toolchains/             # 交叉编译工具链
 ├── include/fluxrtc/            # 公开 C++20 头文件（唯一对外安装头目录）
 ├── src/
-│   ├── media/                  # 采集、像素转换、FFmpeg 编解码、音频播放
+│   ├── media/                  # 零拷贝采集、像素转换、MF/D3D11VA/FFmpeg 编解码、多后端视频渲染、音频播放
 │   ├── core/                   # PeerConnection、MediaPacer、ICE/STUN/TURN、DTLS、SRTP、RTP/RTCP、SDP、SCTP
 │   ├── whip/                   # WhipClient 与 WHIP/WHEP/SRS/ZLMediaKit 信令
 │   ├── util/                   # 缓冲、Annex-B、Socket、线程、定时器与日志
 │   └── internal/               # 私有内部头文件
 ├── examples/                   # 命令行示例（flux_push、flux_pull、flux_loopback、flux_capture_push）
-└── tests/                      # 15 套 C++20 自动化 CTest 单元测试
+└── tests/                      # 16 套 C++20 自动化 CTest 单元测试
 ```
 
 ---
@@ -292,7 +292,7 @@ FluxRTC/
 | `fluxrtc_signaling` | WHIP / WHEP、SRS 与 ZLMediaKit 信令交互 |
 | `fluxrtc_video_converter` | 10 种 YUV/RGB 格式互转、自定义 stride、缩放与旋转 |
 | `fluxrtc_codec` | H.264 / H.265 软硬件编解码、Opus 重采样/FIFO 切片与 G.711 |
-| `fluxrtc_capture` | 设备枚举、合成源/文件源采集、Windows 桌面采集（WGC/DXGI/GDI）与实时采集编码管线 |
+| `fluxrtc_capture` | 设备枚举、合成源、压缩文件直通 / 原始像素文件采集、Windows 桌面（WGC/DXGI/GDI）与 MF 摄像头采集 |
 | `fluxrtc_zero_copy_pipeline` | Windows WGC/DXGI 零拷贝采集 → MF D3D11 硬编 → D3D11VA 硬解 → D3D11/OpenGL 零拷贝渲染闭环 |
 | `fluxrtc_audio_player` | CoreAudio / CallbackSink 音频播放、重采样、音量/静音与延迟上限 |
 | `fluxrtc_internal_utils` | `IniFile`、日志、`PeriodicTimer`、`WorkerThread` |
