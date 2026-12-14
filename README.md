@@ -8,8 +8,9 @@
 
 ### 1. 媒体处理管线
 - **音视频采集**（`VideoCapture` / `AudioCapture`）
-  - 支持摄像头、桌面屏幕、麦克风、本地媒体文件/网络流，以及内置 `Synthetic` 合成测试源。
-  - 提供跨平台设备枚举（macOS：`AVFoundation`/`CoreGraphics`；Windows：`dshow`/`gdigrab`；Linux：`v4l2`/`x11grab`/`pulse`/`alsa`）。
+  - 支持摄像头、桌面屏幕/窗口、麦克风、本地媒体文件/网络流，以及内置 `Synthetic` 合成测试源。
+  - Windows 原生桌面采集支持 **WGC**（Windows Graphics Capture）、**DXGI**（Desktop Duplication）与 **GDI**（`BitBlt` / `PrintWindow`）三种后端，通过 `ScreenCaptureBackend` 枚举精确选择（传哪种用哪种，`Default` 按 `WGC → DXGI → GDI` 回退），并通过 `screenIndex`（默认 `0`）或 `windowHandle` 指定目标。
+  - 提供跨平台设备枚举（macOS：`AVFoundation` / `CoreGraphics`；Windows：`dshow` / `EnumDisplayMonitors`；Linux：`v4l2` / `x11grab` / `pulse` / `alsa`）。
 - **像素格式转换、缩放与旋转**（`RawVideoFrame` / `VideoConverter`）
   - 基于多平面视图与任意自定义 stride 设计，支持 `I420`、`YV12`、`NV12`、`NV21`、`YUY2`、`RGB24`、`BGR24`、`RGBA`、`BGRA`、`ARGB` 共 10 种格式互转、缩放与 0°/90°/180°/270° 旋转。
 - **音视频编解码**（`VideoEncoder` / `VideoDecoder` / `AudioEncoder` / `AudioDecoder`）
@@ -50,7 +51,7 @@
 | `video_frame.hpp` | `PixelFormat`、`RawVideoFrameView`、`RawVideoFrame` | 多平面原始视频帧视图与容器 |
 | `video_converter.hpp` | `VideoConverter` | 像素格式转换、缩放、旋转、一步转换缩放 |
 | `video_codec.hpp` | `VideoEncoder`、`VideoDecoder` | H.264 / H.265 软硬件编解码 |
-| `video_capture.hpp` | `VideoCapture` | 摄像头 / 屏幕 / 文件 / 合成源视频采集与设备枚举 |
+| `video_capture.hpp` | `VideoCapture`、`VideoCaptureConfig`、`ScreenCaptureBackend` | 摄像头 / 桌面（WGC、DXGI、GDI）/ 文件 / 合成源采集与设备枚举 |
 | `audio_frame.hpp` | `AudioSampleFormat`、`RawAudioFrameView`、`RawAudioFrame` | 原始 PCM 音频帧视图与容器 |
 | `audio_codec.hpp` | `AudioEncoder`、`AudioDecoder` | Opus / G.711 / AAC 音频编解码 |
 | `audio_capture.hpp` | `AudioCapture` | 麦克风 / 文件 / 合成源音频采集与设备枚举 |
@@ -90,6 +91,15 @@ fluxrtc::connectSignaling(pusher, "http://127.0.0.1:1985/rtc/v1/whip/?app=live&s
 
 fluxrtc::VideoCapture capture;
 capture.open({.sourceType = fluxrtc::VideoSourceType::Camera, .width = 1280, .height = 720, .fps = 30});
+// 如需在 Windows 下采集桌面屏幕，可显式指定后端枚举（WGC / DXGI / GDI / Default）与屏幕索引（默认 0）：
+// capture.open({
+//     .sourceType = fluxrtc::VideoSourceType::Screen,
+//     .width = 1280,
+//     .height = 720,
+//     .fps = 30,
+//     .screenBackend = fluxrtc::ScreenCaptureBackend::WGC,
+//     .screenIndex = 0,
+// });
 capture.start([&](const fluxrtc::RawVideoFrameView& raw) {
     std::vector<fluxrtc::EncodedVideoPacket> packets;
     if (encoder.encode(raw, packets).ok()) {
@@ -201,6 +211,9 @@ $BUILD/examples/flux_capture_push --source synthetic --codec h265 --seconds 3
 # 摄像头实时推流至 WHIP 服务器
 $BUILD/examples/flux_capture_push --source camera --codec h264 --url http://127.0.0.1:1985/rtc/v1/whip/?app=live&stream=cam
 
+# Windows 桌面采集（通过 --screen-backend 选择 wgc / dxgi / gdi / default，--screen 选择第几块屏，默认 0）
+$BUILD/examples/flux_capture_push --source screen --screen 0 --screen-backend wgc --codec h264 --seconds 3
+
 # H.264 / H.265 裸码流逐比特一致本地推拉回环校验
 $BUILD/examples/flux_loopback --file examples/media/sample.h264 --codec h264 --frames 150
 $BUILD/examples/flux_loopback --file examples/media/sample.h265 --codec h265 --frames 150
@@ -249,7 +262,7 @@ FluxRTC/
 | `fluxrtc_signaling` | WHIP / WHEP、SRS 与 ZLMediaKit 信令交互 |
 | `fluxrtc_video_converter` | 10 种 YUV/RGB 格式互转、自定义 stride、缩放与旋转 |
 | `fluxrtc_codec` | H.264 / H.265 软硬件编解码、Opus 重采样/FIFO 切片与 G.711 |
-| `fluxrtc_capture` | 设备枚举、合成源/文件源采集与实时采集编码管线 |
+| `fluxrtc_capture` | 设备枚举、合成源/文件源采集、Windows 桌面采集（WGC/DXGI/GDI）与实时采集编码管线 |
 | `fluxrtc_audio_player` | CoreAudio / CallbackSink 音频播放、重采样、音量/静音与延迟上限 |
 | `fluxrtc_internal_utils` | `IniFile`、日志、`PeriodicTimer`、`WorkerThread` |
 | `fluxrtc_access_unit_reader` | Annex-B 裸码流按帧读取器 |
