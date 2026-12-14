@@ -2,9 +2,9 @@ name: FluxRTC Windows Build
 
 on:
   push:
-    branches: [ main]
+    branches: [ main, master, "feat/**", "fix/**" ]
   pull_request:
-    branches: [ main]
+    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
@@ -24,40 +24,52 @@ jobs:
         with:
           submodules: recursive
 
+      # 1. 设置 MSVC 开发者环境（确保 cl.exe, link.exe, Ninja 都在 PATH 中）
       - name: Setup MSVC Developer Environment
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - name: Setup vcpkg & Install Dependencies
-        uses: lukka/run-vcpkg@v11
+      # 2. 缓存 vcpkg 依赖二进制包（大幅缩短二次构建时间）
+      - name: Cache vcpkg dependencies
+        uses: actions/cache@v4
         with:
-          vcpkgDirectory: ${{ github.workspace }}/vcpkg
-          vcpkgGitCommitId: "master" # 若仓库里已有 vcpkg 子模块，可改为读取子模块或固定 commit
-          runVcpkgInstall: true
-          vcpkgJsonGlob: "**/vcpkg.json"
-          vcpkgTriplet: ${{ env.VCPKG_DEFAULT_TRIPLET }}
+          path: |
+            ${{ github.workspace }}/build/vcpkg_installed
+            ${{ env.LOCALAPPDATA }}/vcpkg/archives
+          key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-
 
-      - name: Configure FluxRTC with CMake & Ninja
+      # 3. 配置 CMake 并触发 vcpkg Manifest 自动安装
+      # 注：CMake + vcpkg.cmake 工具链会自动读取根目录下的 vcpkg.json 并安装依赖
+      - name: Configure CMake
         shell: pwsh
         run: |
           cmake -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} `
-            -DCMAKE_TOOLCHAIN_FILE="${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET="${{ env.VCPKG_DEFAULT_TRIPLET }}" `
-            -DBUILD_SHARED_LIBS=ON
+            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DVCPKG_TARGET_TRIPLET=${{ env.VCPKG_DEFAULT_TRIPLET }} `
+            -DBUILD_SHARED_LIBS=ON `
+            -DVCPKG_MANIFEST_MODE=ON
 
+      # 4. 构建 FluxRTC 库
       - name: Build FluxRTC
         shell: pwsh
         run: |
           cmake --build build --config ${{ env.CMAKE_BUILD_TYPE }} --parallel
 
+      # 5. 运行测试（如果 CMakeLists.txt 包含 CTest 并且生成了测试文件）
       - name: Run Tests (CTest)
-        if: hashFiles('build/CTestTestfile.cmake') != ''
         shell: pwsh
         run: |
-          ctest --test-dir build -C ${{ env.CMAKE_BUILD_TYPE }} --output-on-failure
+          if (Test-Path build/CTestTestfile.cmake) {
+            ctest --test-dir build -C ${{ env.CMAKE_BUILD_TYPE }} --output-on-failure
+          } else {
+            Write-Host "No tests found, skipping tests."
+          }
 
+      # 6. 归档生成的库文件和头文件
       - name: Package Artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -66,4 +78,5 @@ jobs:
             build/**/*.lib
             build/**/*.dll
             build/**/*.exe
+            build/vcpkg_installed/${{ env.VCPKG_DEFAULT_TRIPLET }}/bin/*.dll
           if-no-files-found: ignore
