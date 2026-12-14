@@ -58,6 +58,7 @@ target_compile_definitions(fluxrtc_internal INTERFACE
 )
 if(WIN32)
     target_compile_definitions(fluxrtc_internal INTERFACE _TIMESPEC_DEFINED)
+    target_link_libraries(fluxrtc_internal INTERFACE ws2_32 iphlpapi)
 endif()
 
 find_package(Threads REQUIRED)
@@ -316,6 +317,8 @@ if(FLUX_BUILD_CORE)
         )
     elseif(UNIX)
         target_link_options(FluxRTC PRIVATE "-Wl,--exclude-libs,ALL")
+    elseif(WIN32)
+        target_link_libraries(FluxRTC PRIVATE ws2_32 iphlpapi)
     endif()
 
     set_target_properties(FluxRTC PROPERTIES

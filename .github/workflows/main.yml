@@ -13,10 +13,13 @@ permissions:
 env:
   VCPKG_DEFAULT_TRIPLET: x64-windows
   CMAKE_BUILD_TYPE: Release
+  VCPKG_FORCE_DOWNLOADED_BINARIES: "1"
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
 
     steps:
       - name: Checkout FluxRTC
@@ -30,53 +33,63 @@ jobs:
         with:
           arch: x64
 
-      # 2. 缓存 vcpkg 依赖二进制包（大幅缩短二次构建时间）
-      - name: Cache vcpkg dependencies
+      # 2. 缓存 vcpkg 二进制归档（大幅缩短二次构建时间）
+      - name: Cache vcpkg binary archives
         uses: actions/cache@v4
         with:
-          path: |
-            ${{ github.workspace }}/build/vcpkg_installed
-            ${{ env.LOCALAPPDATA }}/vcpkg/archives
-          key: ${{ runner.os }}-vcpkg-${{ hashFiles('vcpkg.json') }}
+          path: ${{ env.VCPKG_DEFAULT_BINARY_CACHE }}
+          key: ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'ci/vcpkg-ports/**') }}
           restore-keys: |
-            ${{ runner.os }}-vcpkg-
+            ${{ runner.os }}-${{ env.VCPKG_DEFAULT_TRIPLET }}-vcpkg-
 
       # 3. 配置 CMake 并触发 vcpkg Manifest 自动安装
-      # 注：CMake + vcpkg.cmake 工具链会自动读取根目录下的 vcpkg.json 并安装依赖
+      # 注：CMake + vcpkg.cmake 工具链会自动读取根目录下的 vcpkg.json 与 vcpkg-configuration.json 并安装依赖
       - name: Configure CMake
         shell: pwsh
         run: |
-          cmake -B build -G Ninja `
+          New-Item -ItemType Directory -Force -Path "$env:VCPKG_DEFAULT_BINARY_CACHE" | Out-Null
+          $vcpkgRoot = if ($env:VCPKG_INSTALLATION_ROOT) { $env:VCPKG_INSTALLATION_ROOT } else { $env:VCPKG_ROOT }
+          if (-not $vcpkgRoot -or -not (Test-Path "$vcpkgRoot/scripts/buildsystems/vcpkg.cmake")) {
+            throw "vcpkg toolchain not found (VCPKG_INSTALLATION_ROOT='$env:VCPKG_INSTALLATION_ROOT', VCPKG_ROOT='$env:VCPKG_ROOT')"
+          }
+          cmake -S . -B build -G Ninja `
             -DCMAKE_BUILD_TYPE=${{ env.CMAKE_BUILD_TYPE }} `
-            -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkgRoot/scripts/buildsystems/vcpkg.cmake" `
             -DVCPKG_TARGET_TRIPLET=${{ env.VCPKG_DEFAULT_TRIPLET }} `
-            -DBUILD_SHARED_LIBS=ON `
             -DVCPKG_MANIFEST_MODE=ON
 
-      # 4. 构建 FluxRTC 库
+      # 4. 构建 FluxRTC 库、示例程序与单元测试
       - name: Build FluxRTC
         shell: pwsh
         run: |
-          cmake --build build --config ${{ env.CMAKE_BUILD_TYPE }} --parallel
+          cmake --build build --parallel
 
-      # 5. 运行测试（如果 CMakeLists.txt 包含 CTest 并且生成了测试文件）
+      # 5. 运行测试（将 fluxrtc.dll 及第三方运行时 DLL 目录加入 PATH）
       - name: Run Tests (CTest)
         shell: pwsh
         run: |
           if (Test-Path build/CTestTestfile.cmake) {
-            ctest --test-dir build -C ${{ env.CMAKE_BUILD_TYPE }} --output-on-failure
+            $env:PATH = "${{ github.workspace }}\build;${{ github.workspace }}\build\vcpkg_installed\${{ env.VCPKG_DEFAULT_TRIPLET }}\bin;$env:PATH"
+            ctest --test-dir build --output-on-failure
           } else {
             Write-Host "No tests found, skipping tests."
           }
 
-      # 6. 归档生成的库文件和头文件
+      # 6. 安装公开头文件、库、CMake 包配置及示例程序，并随包复制第三方运行时 DLL
+      - name: Install and Collect Runtime DLLs
+        shell: pwsh
+        run: |
+          cmake --install build --prefix dist
+          $vcpkgBin = "build/vcpkg_installed/${{ env.VCPKG_DEFAULT_TRIPLET }}/bin"
+          if (Test-Path $vcpkgBin) {
+            New-Item -ItemType Directory -Force -Path "dist/bin" | Out-Null
+            Copy-Item -Path "$vcpkgBin/*.dll" -Destination "dist/bin/" -Force
+          }
+
+      # 7. 归档安装产物（include/、bin/、lib/、lib/cmake/FluxRTC/）
       - name: Package Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: FluxRTC-windows-${{ env.VCPKG_DEFAULT_TRIPLET }}-${{ env.CMAKE_BUILD_TYPE }}
-          path: |
-            build/**/*.lib
-            build/**/*.dll
-            build/**/*.exe
-            build/vcpkg_installed/${{ env.VCPKG_DEFAULT_TRIPLET }}/bin/*.dll
-          if-no-files-found: ignore
+          path: dist/
+          if-no-files-found: error
