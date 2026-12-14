@@ -7,6 +7,7 @@
 // Usage:
 //   flux_capture_push --list-devices
 //   flux_capture_push [--source synthetic|camera|screen|file] [--device <id|path>]
+//                     [--screen <index>] [--screen-backend default|wgc|dxgi|gdi]
 //                     [--codec h264|h265] [--width 640] [--height 360] [--fps 30]
 //                     [--bitrate 1000000] [--seconds 3] [--url <whip_url>]
 //
@@ -58,9 +59,13 @@ void printDevices() {
         std::printf("  (none detected)\n");
     } else {
         for (const auto& d : vdevs) {
-            const char* kind = (d.sourceType == fluxrtc::VideoSourceType::Screen) ? "screen" : "camera";
-            std::printf("  [%s] id=\"%s\" name=\"%s\"%s\n",
-                        kind, d.id.c_str(), d.name.c_str(), d.isDefault ? " (default)" : "");
+            if (d.sourceType == fluxrtc::VideoSourceType::Screen) {
+                std::printf("  [screen] index=%d name=\"%s\"%s\n",
+                            d.screenIndex, d.name.c_str(), d.isDefault ? " (default)" : "");
+            } else {
+                std::printf("  [camera] id=\"%s\" name=\"%s\"%s\n",
+                            d.id.c_str(), d.name.c_str(), d.isDefault ? " (default)" : "");
+            }
         }
     }
 
@@ -83,6 +88,13 @@ fluxrtc::VideoSourceType parseVideoSource(const std::string& s) {
     return fluxrtc::VideoSourceType::Synthetic;
 }
 
+fluxrtc::ScreenCaptureBackend parseScreenBackend(const std::string& s) {
+    if (s == "wgc") return fluxrtc::ScreenCaptureBackend::WGC;
+    if (s == "dxgi") return fluxrtc::ScreenCaptureBackend::DXGI;
+    if (s == "gdi") return fluxrtc::ScreenCaptureBackend::GDI;
+    return fluxrtc::ScreenCaptureBackend::Default;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -92,6 +104,7 @@ int main(int argc, char** argv) {
             "Usage:\n"
             "  flux_capture_push --list-devices\n"
             "  flux_capture_push [--source synthetic|camera|screen|file] [--device <id|path>]\n"
+            "                    [--screen <index>] [--screen-backend default|wgc|dxgi|gdi]\n"
             "                    [--codec h264|h265] [--width 640] [--height 360] [--fps 30]\n"
             "                    [--bitrate 1000000] [--seconds 3] [--url <whip_url>]\n");
         return 0;
@@ -104,6 +117,8 @@ int main(int argc, char** argv) {
 
     const std::string sourceStr = args.get("source", "synthetic");
     const std::string deviceId = args.get("device", "");
+    const int32_t screenIndex = args.getInt("screen", 0);
+    const std::string screenBackendStr = args.get("screen-backend", "default");
     const std::string codecStr = args.get("codec", "h264");
     const int32_t width = args.getInt("width", 640);
     const int32_t height = args.getInt("height", 360);
@@ -152,6 +167,8 @@ int main(int argc, char** argv) {
     fluxrtc::VideoCaptureConfig vcapCfg{};
     vcapCfg.sourceType = parseVideoSource(sourceStr);
     vcapCfg.deviceId = deviceId;
+    vcapCfg.screenBackend = parseScreenBackend(screenBackendStr);
+    vcapCfg.screenIndex = screenIndex;
     vcapCfg.width = width;
     vcapCfg.height = height;
     vcapCfg.fps = fps;

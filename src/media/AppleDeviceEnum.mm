@@ -62,6 +62,7 @@ std::vector<VideoDeviceInfo> enumerateAppleVideoDevices() {
                                 std::to_string(CGDisplayPixelsHigh(displays[i])) + ")";
                     info.sourceType = VideoSourceType::Screen;
                     info.isDefault = (displays[i] == mainDisplay);
+                    info.screenIndex = static_cast<int32_t>(i);
                     result.push_back(std::move(info));
                 }
             }

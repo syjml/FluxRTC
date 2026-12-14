@@ -273,6 +273,8 @@ if(FLUX_BUILD_CORE)
         list(APPEND FLUX_MEDIA_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm")
         set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/media/AppleDeviceEnum.mm"
             PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+    elseif(WIN32)
+        list(APPEND FLUX_MEDIA_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/src/media/WinScreenCapture.cpp")
     endif()
 
     add_library(fluxrtc_media_obj OBJECT ${FLUX_MEDIA_SRCS})
@@ -325,7 +327,7 @@ if(FLUX_BUILD_CORE)
     elseif(UNIX)
         target_link_options(FluxRTC PRIVATE "-Wl,--exclude-libs,ALL")
     elseif(WIN32)
-        target_link_libraries(FluxRTC PRIVATE ws2_32 iphlpapi)
+        target_link_libraries(FluxRTC PRIVATE ws2_32 iphlpapi d3d11 dxgi gdi32 user32)
     endif()
 
     set_target_properties(FluxRTC PROPERTIES

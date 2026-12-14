@@ -619,6 +619,21 @@ Status VideoConverter::convertAndScale(const RawVideoFrameView& src,
     }
 
     if (dst.format == PixelFormat::I420) {
+        // When downscaling from 32-bit packed RGB/BGR (e.g. 4K/5K desktop BGRA -> 720p I420),
+        // scale first on the packed buffer so color conversion runs on the much smaller frame.
+        const int64_t srcPixels = static_cast<int64_t>(src.width) * static_cast<int64_t>(src.height);
+        const int64_t dstPixels = static_cast<int64_t>(dst.width) * static_cast<int64_t>(dst.height);
+        if ((src.format == PixelFormat::BGRA || src.format == PixelFormat::RGBA || src.format == PixelFormat::ARGB) &&
+            dstPixels < srcPixels) {
+            RawVideoFrame scaledPacked = RawVideoFrame::create(src.format, dst.width, dst.height, src.pts);
+            if (scaledPacked.empty()) {
+                return Status::Error(-1, "Failed to allocate intermediate scaled packed frame");
+            }
+            Status st = scale(src, scaledPacked.mutableView(), filter);
+            if (!st.ok()) return st;
+            return convertToI420(scaledPacked.view(), dst);
+        }
+
         RawVideoFrame srcI420 = RawVideoFrame::create(PixelFormat::I420, src.width, src.height, src.pts);
         if (srcI420.empty()) {
             return Status::Error(-1, "Failed to allocate intermediate I420 frame");

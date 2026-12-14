@@ -389,6 +389,132 @@ void testCaptureErrorGuards() {
     FLUX_CHECK(!acap.open(badA).ok());
 }
 
+#if defined(_WIN32)
+// ---------------------------------------------------------------------------
+// 7. Windows native screen capture backends (WGC / DXGI / GDI)
+// ---------------------------------------------------------------------------
+void testWindowsScreenCaptureBackends() {
+    // Verify display monitors are enumerated with zero-based screenIndex
+    const auto vdevs = VideoCapture::enumerateDevices();
+    bool foundScreen = false;
+    for (const auto& d : vdevs) {
+        if (d.sourceType == VideoSourceType::Screen) {
+            FLUX_CHECK(d.screenIndex >= 0);
+            foundScreen = true;
+            std::cout << "[info] win screen: index=" << d.screenIndex << " name=" << d.name
+                      << (d.isDefault ? " (default)" : "") << "\n";
+        }
+    }
+    FLUX_CHECK(foundScreen);
+
+    // Verify screenIndex validation, default screen 0, and DXGI window guard
+    {
+        VideoCapture cap;
+        VideoCaptureConfig cfg{};
+        FLUX_CHECK(cfg.screenIndex == 0);
+        FLUX_CHECK(cfg.windowHandle == 0);
+
+        cfg.sourceType = VideoSourceType::Screen;
+        cfg.screenBackend = ScreenCaptureBackend::GDI;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.fps = 15;
+
+        cfg.screenIndex = -1;
+        FLUX_CHECK(!cap.open(cfg).ok());
+
+        cfg.screenIndex = 999;
+        FLUX_CHECK(!cap.open(cfg).ok());
+
+        cfg.screenIndex = 0;
+        cfg.windowHandle = 1;
+        cfg.screenBackend = ScreenCaptureBackend::DXGI;
+        FLUX_CHECK(!cap.open(cfg).ok());
+    }
+
+    auto runBackendCase = [](ScreenCaptureBackend backend, const char* expectedName, bool required) {
+        VideoCapture cap;
+        VideoCaptureConfig cfg{};
+        cfg.sourceType = VideoSourceType::Screen;
+        cfg.screenBackend = backend;
+        cfg.width = 320;
+        cfg.height = 180;
+        cfg.fps = 20;
+        cfg.outputFormat = PixelFormat::I420;
+        cfg.captureCursor = true;
+        cfg.hideCaptureBorder = true;
+        // Leaving cfg.screenIndex untouched defaults to screen 0
+        FLUX_CHECK(cfg.screenIndex == 0);
+
+        const Status openSt = cap.open(cfg);
+        if (!openSt.ok()) {
+            std::cout << "[warn] screen backend '" << expectedName << "' open failed: "
+                      << openSt.message << "\n";
+            if (required) {
+                FLUX_CHECK(openSt.ok());
+            }
+            return;
+        }
+
+        FLUX_CHECK(cap.isOpen());
+        FLUX_CHECK(cap.config().screenIndex == 0);
+        FLUX_CHECK(cap.activeBackendName() == expectedName);
+
+        std::mutex mtx;
+        std::condition_variable cv;
+        int count = 0;
+        int64_t lastPts = -1;
+
+        FLUX_CHECK(cap.start([&](const RawVideoFrameView& frame) {
+            FLUX_CHECK(frame.isValid());
+            FLUX_CHECK(frame.format == PixelFormat::I420);
+            FLUX_CHECK(frame.width == 320 && frame.height == 180);
+            FLUX_CHECK(frame.pts > lastPts);
+            lastPts = frame.pts;
+
+            std::lock_guard<std::mutex> lock(mtx);
+            ++count;
+            if (count >= 3) {
+                cv.notify_all();
+            }
+        }).ok());
+
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            FLUX_CHECK(cv.wait_for(lock, 4s, [&] { return count >= 3; }));
+        }
+
+        cap.stop();
+        FLUX_CHECK(!cap.isRunning());
+        FLUX_CHECK(cap.isOpen());
+
+        // Confirm clean restart after explicit stop
+        int restartCount = 0;
+        FLUX_CHECK(cap.start([&](const RawVideoFrameView& frame) {
+            FLUX_CHECK(frame.isValid());
+            std::lock_guard<std::mutex> lock(mtx);
+            ++restartCount;
+            if (restartCount >= 2) {
+                cv.notify_all();
+            }
+        }).ok());
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            FLUX_CHECK(cv.wait_for(lock, 4s, [&] { return restartCount >= 2; }));
+        }
+
+        cap.close();
+        FLUX_CHECK(!cap.isOpen() && !cap.isRunning());
+        std::cout << "[info] win screen backend '" << expectedName << "' captured & restarted OK\n";
+    };
+
+    // GDI works on all desktop sessions; WGC/DXGI require interactive DWM/GPU session
+    runBackendCase(ScreenCaptureBackend::GDI, "gdi", true);
+    runBackendCase(ScreenCaptureBackend::WGC, "wgc", false);
+    runBackendCase(ScreenCaptureBackend::DXGI, "dxgi", false);
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -398,7 +524,10 @@ int main() {
     testAudioCaptureSynthetic();
     testCaptureToCodecPipeline();
     testCaptureErrorGuards();
+#if defined(_WIN32)
+    testWindowsScreenCaptureBackends();
+#endif
 
-    std::cout << "[PASS] test_capture (all 6 test suites passed)\n";
+    std::cout << "[PASS] test_capture (all test suites passed)\n";
     return 0;
 }

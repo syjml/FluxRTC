@@ -6,6 +6,10 @@
 
 #include <fluxrtc/video_converter.hpp>
 
+#if defined(_WIN32)
+#include "WinScreenCapture.hpp"
+#endif
+
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavdevice/avdevice.h>
@@ -152,7 +156,8 @@ void resolvePlatformVideoInput(const VideoCaptureConfig& cfg,
         outFormatName = "avfoundation";
     }
     if (cfg.sourceType == VideoSourceType::Screen) {
-        outInputUrl = (cfg.deviceId.empty() ? "Capture screen 0" : cfg.deviceId) + ":none";
+        const int32_t idx = cfg.screenIndex >= 0 ? cfg.screenIndex : 0;
+        outInputUrl = (cfg.deviceId.empty() ? ("Capture screen " + std::to_string(idx)) : cfg.deviceId) + ":none";
     } else {
         outInputUrl = (cfg.deviceId.empty() ? "default" : cfg.deviceId) + ":none";
     }
@@ -201,6 +206,11 @@ struct VideoCapture::Impl {
     RawVideoFrame convertedFrame{};
     RawVideoFrame rotatedFrame{};
 
+#if defined(_WIN32)
+    // Native Windows screen capture backend (WGC / DXGI / GDI)
+    std::unique_ptr<detail::WinScreenCapturer> winScreen{};
+#endif
+
     // Capture thread lifecycle
     std::atomic<bool> running{false};
     std::mutex sleepMutex{};
@@ -210,6 +220,11 @@ struct VideoCapture::Impl {
 
     void stopThread() noexcept {
         running.store(false, std::memory_order_release);
+#if defined(_WIN32)
+        if (winScreen) {
+            winScreen->stop();
+        }
+#endif
         sleepCv.notify_all();
         if (worker.joinable()) {
             worker.join();
@@ -219,6 +234,12 @@ struct VideoCapture::Impl {
 
     void closeAll() noexcept {
         stopThread();
+#if defined(_WIN32)
+        if (winScreen) {
+            winScreen->close();
+            winScreen.reset();
+        }
+#endif
         fmtCtx.reset();
         decCtx.reset();
         avFrame.reset();
@@ -437,6 +458,12 @@ std::vector<VideoDeviceInfo> VideoCapture::enumerateDevices() {
             avdevice_free_list_devices(&devList);
         }
     }
+#if defined(_WIN32)
+    auto screens = detail::enumerateWinScreenDevices();
+    result.insert(result.end(),
+                  std::make_move_iterator(screens.begin()),
+                  std::make_move_iterator(screens.end()));
+#endif
     return result;
 #endif
 }
@@ -450,6 +477,9 @@ Status VideoCapture::open(const VideoCaptureConfig& config) {
     if (config.outputFormat == PixelFormat::Unknown) {
         return Status::Error(-1, "VideoCapture requires a valid outputFormat");
     }
+    if (config.sourceType == VideoSourceType::Screen && config.screenIndex < 0) {
+        return Status::Error(-1, "VideoCapture screenIndex must be non-negative");
+    }
 
     if (config.sourceType == VideoSourceType::Synthetic) {
         impl_->config = config;
@@ -460,6 +490,24 @@ Status VideoCapture::open(const VideoCaptureConfig& config) {
 
     if (config.sourceType == VideoSourceType::FileOrUrl && config.deviceId.empty()) {
         return Status::Error(-1, "VideoCapture FileOrUrl requires a non-empty deviceId/path");
+    }
+
+    if (config.sourceType == VideoSourceType::Screen && config.inputFormatOverride.empty()) {
+#if defined(_WIN32)
+        std::unique_ptr<detail::WinScreenCapturer> winScreen;
+        if (auto st = detail::openWinScreenCapturer(config, winScreen); !st) {
+            return st;
+        }
+        impl_->winScreen = std::move(winScreen);
+        impl_->config = config;
+        impl_->backendName = std::string(impl_->winScreen->backendName());
+        impl_->opened = true;
+        return Status::Ok();
+#else
+        if (config.screenBackend != ScreenCaptureBackend::Default) {
+            return Status::Error(-1, "ScreenCaptureBackend::WGC/DXGI/GDI are only supported on Windows");
+        }
+#endif
     }
 
     ensureAvDeviceRegistered();
@@ -485,7 +533,11 @@ Status VideoCapture::open(const VideoCaptureConfig& config) {
             av_dict_set(&opts, "video_size", sizeStr.c_str(), 0);
             av_dict_set(&opts, "pixel_format", "nv12", 0);
         } else if (config.sourceType == VideoSourceType::Screen) {
-            av_dict_set(&opts, "capture_cursor", config.captureCursor ? "1" : "0", 0);
+            if (fmtName == "gdigrab") {
+                av_dict_set(&opts, "draw_mouse", config.captureCursor ? "1" : "0", 0);
+            } else {
+                av_dict_set(&opts, "capture_cursor", config.captureCursor ? "1" : "0", 0);
+            }
         }
     }
 
@@ -565,6 +617,21 @@ Status VideoCapture::start(FrameCallback onFrame) {
 
     impl_->callback = std::move(onFrame);
     impl_->running.store(true, std::memory_order_release);
+#if defined(_WIN32)
+    if (impl_->winScreen) {
+        auto st = impl_->winScreen->start([this](const RawVideoFrameView& raw, int64_t ptsUs) {
+            if (impl_->running.load(std::memory_order_acquire)) {
+                impl_->emitTransformed(raw, ptsUs);
+            }
+        });
+        if (!st) {
+            impl_->running.store(false, std::memory_order_release);
+            impl_->callback = nullptr;
+            return st;
+        }
+        return Status::Ok();
+    }
+#endif
     impl_->worker = std::thread([this]() {
         if (impl_->config.sourceType == VideoSourceType::Synthetic) {
             impl_->runSyntheticLoop();
